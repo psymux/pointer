@@ -30,10 +30,14 @@ TEXTURE_URL = "https://svs.gsfc.nasa.gov/vis/a000000/a003100/a003191/frames/2048
 DEFAULT_POINTER_CONFIG_PATH = "pointer_config.json"
 
 ADDR_OPERATING_MODE = 11
+ADDR_HARDWARE_ERROR_STATUS = 70
 ADDR_TORQUE_ENABLE = 64
 ADDR_PROFILE_VELOCITY = 112
 ADDR_GOAL_POSITION = 116
+ADDR_MOVING = 122
 ADDR_PRESENT_POSITION = 132
+ADDR_PRESENT_VOLTAGE = 144
+ADDR_PRESENT_TEMPERATURE = 146
 
 OPERATING_MODE_POSITION = 3
 OPERATING_MODE_EXTENDED_POSITION = 4
@@ -112,6 +116,10 @@ def circular_distance_deg(a, b):
 
 def clamp_azimuth(az_deg, az_min_deg, az_max_deg):
     az = normalize_degrees_360(az_deg)
+
+    if az_max_deg - az_min_deg >= 360.0:
+        return az, False
+
     az_min = normalize_degrees_360(az_min_deg)
     az_max = normalize_degrees_360(az_max_deg)
 
@@ -305,7 +313,7 @@ class DxlPointerController:
         if not self.port_handler.setBaudRate(self.baud):
             raise RuntimeError(f"Failed to set baud {self.baud}")
 
-        self._set_mode(self.base_id, OPERATING_MODE_POSITION)
+        self._set_mode(self.base_id, OPERATING_MODE_EXTENDED_POSITION)
         self._set_mode(self.alt_id, OPERATING_MODE_EXTENDED_POSITION)
         self._write4(self.base_id, ADDR_PROFILE_VELOCITY, self.base_profile_velocity)
         self._write4(self.alt_id, ADDR_PROFILE_VELOCITY, self.alt_profile_velocity)
@@ -331,6 +339,26 @@ class DxlPointerController:
                 f"write4 failed id={dxl_id} addr={address} comm={dxl_comm_result} err={dxl_error}"
             )
 
+    def _read1(self, dxl_id, address):
+        value, dxl_comm_result, dxl_error = self.packet_handler.read1ByteTxRx(
+            self.port_handler, dxl_id, address
+        )
+        if dxl_comm_result != 0 or dxl_error != 0:
+            raise RuntimeError(
+                f"read1 failed id={dxl_id} addr={address} comm={dxl_comm_result} err={dxl_error}"
+            )
+        return value
+
+    def _read2(self, dxl_id, address):
+        value, dxl_comm_result, dxl_error = self.packet_handler.read2ByteTxRx(
+            self.port_handler, dxl_id, address
+        )
+        if dxl_comm_result != 0 or dxl_error != 0:
+            raise RuntimeError(
+                f"read2 failed id={dxl_id} addr={address} comm={dxl_comm_result} err={dxl_error}"
+            )
+        return value
+
     def _read4(self, dxl_id, address, *, signed):
         value, dxl_comm_result, dxl_error = self.packet_handler.read4ByteTxRx(
             self.port_handler, dxl_id, address
@@ -352,7 +380,7 @@ class DxlPointerController:
         self._write1(self.alt_id, ADDR_TORQUE_ENABLE, torque_value)
 
     def read_present_positions(self):
-        base_pos = self._read4(self.base_id, ADDR_PRESENT_POSITION, signed=False)
+        base_pos = self._read4(self.base_id, ADDR_PRESENT_POSITION, signed=True)
         alt_pos = self._read4(self.alt_id, ADDR_PRESENT_POSITION, signed=True)
         return base_pos, alt_pos
 
@@ -368,30 +396,19 @@ class DxlPointerController:
 
         az_raw = normalize_degrees_360(float(az_deg) + self.az_offset_deg)
         az_cmd_deg, az_clamped = clamp_azimuth(az_raw, self.az_min_deg, self.az_max_deg)
-        preferred_az_delta_deg = wrap_degrees_180(az_cmd_deg - self.base_reference_az_deg)
-        preferred_base_goal = int(
-            round(
-                self.base_reference_ticks
-                + self.base_dir * preferred_az_delta_deg * self.ticks_per_deg
-            )
-        )
 
-        base_goal = None
-        for wrap_turns in (0, -1, 1, -2, 2):
-            az_delta_deg = preferred_az_delta_deg + (360.0 * wrap_turns)
-            candidate_base_goal = int(
-                round(
-                    self.base_reference_ticks
-                    + self.base_dir * az_delta_deg * self.ticks_per_deg
-                )
-            )
-            if 0 <= candidate_base_goal <= 4095:
-                base_goal = candidate_base_goal
-                break
-
-        if base_goal is None:
-            base_goal = int(clamp(preferred_base_goal, 0, 4095))
-            az_clamped = True
+        # Base runs in Extended Position Control Mode (multi-turn), so the goal tick
+        # isn't confined to a single revolution. Pick whichever whole-revolution
+        # offset of the target azimuth lands closest to where the servo currently
+        # is, so a command never takes the long way around just because the target
+        # azimuth's "canonical" tick sits on the far side of the encoder's raw
+        # tick-0 wrap point from the reference.
+        az_delta_deg = wrap_degrees_180(az_cmd_deg - self.base_reference_az_deg)
+        canonical_base_goal = self.base_reference_ticks + self.base_dir * az_delta_deg * self.ticks_per_deg
+        ticks_per_rev = self.ticks_per_deg * 360.0
+        present_base_ticks = self._read4(self.base_id, ADDR_PRESENT_POSITION, signed=True)
+        revs = round((present_base_ticks - canonical_base_goal) / ticks_per_rev)
+        base_goal = int(round(canonical_base_goal + revs * ticks_per_rev))
 
         alt_raw = float(alt_deg) + self.alt_offset_deg
         alt_cmd_deg = clamp(alt_raw, self.alt_min_deg, self.alt_max_deg)
@@ -399,7 +416,7 @@ class DxlPointerController:
         alt_delta_deg = alt_cmd_deg - self.alt_reference_alt_deg
         alt_goal = int(round(self.alt_reference_ticks + self.alt_dir * alt_delta_deg * self.ticks_per_deg))
 
-        self._write4(self.base_id, ADDR_GOAL_POSITION, base_goal)
+        self._write4(self.base_id, ADDR_GOAL_POSITION, base_goal & 0xFFFFFFFF)
         self._write4(self.alt_id, ADDR_GOAL_POSITION, alt_goal & 0xFFFFFFFF)
 
         return {
@@ -412,6 +429,44 @@ class DxlPointerController:
             "base_goal": base_goal,
             "alt_goal": alt_goal,
         }
+
+    def _base_ticks_to_az_deg(self, ticks):
+        delta_deg = self.base_dir * (ticks - self.base_reference_ticks) / self.ticks_per_deg
+        az_raw = normalize_degrees_360(self.base_reference_az_deg + delta_deg)
+        return az_raw - self.az_offset_deg
+
+    def _alt_ticks_to_alt_deg(self, ticks):
+        delta_deg = self.alt_dir * (ticks - self.alt_reference_ticks) / self.ticks_per_deg
+        return self.alt_reference_alt_deg + delta_deg - self.alt_offset_deg
+
+    def read_status(self):
+        if self.base_reference_ticks is None or self.alt_reference_ticks is None:
+            raise RuntimeError("Missing reference ticks; run --set-reference first.")
+
+        base_pos, alt_pos = self.read_present_positions()
+        axes = {}
+        for label, dxl_id, position_ticks, position_deg in (
+            ("base", self.base_id, base_pos, self._base_ticks_to_az_deg(base_pos)),
+            ("alt", self.alt_id, alt_pos, self._alt_ticks_to_alt_deg(alt_pos)),
+        ):
+            axes[label] = {
+                "id": dxl_id,
+                "torque_enabled": bool(self._read1(dxl_id, ADDR_TORQUE_ENABLE)),
+                "position_ticks": position_ticks,
+                "position_deg": position_deg,
+                "temperature_c": self._read1(dxl_id, ADDR_PRESENT_TEMPERATURE),
+                "voltage_v": self._read2(dxl_id, ADDR_PRESENT_VOLTAGE) / 10.0,
+                "moving": bool(self._read1(dxl_id, ADDR_MOVING)),
+                "hardware_error_status": self._read1(dxl_id, ADDR_HARDWARE_ERROR_STATUS),
+            }
+
+        axes["limits"] = {
+            "az_min_deg": self.az_min_deg,
+            "az_max_deg": self.az_max_deg,
+            "alt_min_deg": self.alt_min_deg,
+            "alt_max_deg": self.alt_max_deg,
+        }
+        return axes
 
 
 def build_pointer_controller(config):
@@ -604,7 +659,7 @@ def main():
     )
     parser.add_argument("--cache-dir", default=None, help="Cache directory for catalogs and ephemerides.")
     parser.add_argument("--serve", action="store_true", help="Start the local web control interface.")
-    parser.add_argument("--host", default="127.0.0.1", help="Bind address for --serve.")
+    parser.add_argument("--host", default="0.0.0.0", help="Bind address for --serve.")
     parser.add_argument("--port", type=int, default=8765, help="Port for --serve.")
     parser.add_argument("--preset-store", default=None, help="JSON file for saved web presets.")
 

@@ -1,0 +1,14 @@
+[Unit]
+Description=Pointer web control (search and point UI)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/sy/pointer
+ExecStart=/home/sy/pointer/.venv/bin/python /home/sy/pointer/main.py --serve
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import socket
 import threading
 import time
 from dataclasses import asdict
@@ -41,7 +42,7 @@ HTML_PAGE = """<!doctype html>
         linear-gradient(180deg, #07151b 0%, #091e26 100%);
       color: var(--text);
     }
-    main { max-width: 980px; margin: 0 auto; padding: 24px; display: grid; gap: 18px; }
+    main { max-width: 980px; margin: 0 auto; padding: 16px; display: grid; gap: 16px; }
     section {
       background: rgba(16, 37, 45, 0.88);
       border: 1px solid rgba(255, 255, 255, 0.08);
@@ -50,24 +51,27 @@ HTML_PAGE = """<!doctype html>
       box-shadow: 0 24px 60px rgba(0, 0, 0, 0.28);
     }
     h1, h2 { margin: 0 0 12px; }
-    h1 { font-size: 1.9rem; }
+    h1 { font-size: 1.6rem; }
     h2 { font-size: 1.1rem; color: var(--accent); }
     .row { display: flex; flex-wrap: wrap; gap: 10px; }
     input, select, button {
       border-radius: 10px;
       border: 1px solid rgba(255, 255, 255, 0.1);
-      padding: 10px 12px;
+      padding: 12px 14px;
       font: inherit;
+      font-size: 1rem;
       color: var(--text);
       background: rgba(0, 0, 0, 0.15);
+      min-height: 44px;
     }
-    input, select { min-width: 180px; flex: 1; }
+    input, select { min-width: 160px; flex: 1; }
     button {
       background: var(--accent);
       color: #1d1b17;
       border: none;
       cursor: pointer;
       font-weight: 700;
+      flex: 1 0 auto;
     }
     button.secondary { background: rgba(255,255,255,0.08); color: var(--text); }
     button.danger { background: var(--danger); color: white; }
@@ -80,6 +84,7 @@ HTML_PAGE = """<!doctype html>
       display: grid;
       gap: 8px;
     }
+    li.active { border-color: var(--accent); background: rgba(255, 209, 102, 0.08); }
     .muted { color: var(--muted); }
     pre {
       margin: 0;
@@ -87,14 +92,60 @@ HTML_PAGE = """<!doctype html>
       font-size: 0.92rem;
       color: var(--muted);
     }
+    .status-empty { color: var(--muted); }
+    .status-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+    .status-name { font-size: 1.15rem; font-weight: 700; }
+    .badge {
+      display: inline-block;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.8rem;
+      font-weight: 700;
+    }
+    .badge.up { background: rgba(6, 214, 160, 0.18); color: #06d6a0; }
+    .badge.down { background: rgba(239, 71, 111, 0.18); color: var(--danger); }
+    .status-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+      gap: 10px;
+    }
+    .stat { background: rgba(0, 0, 0, 0.18); border-radius: 10px; padding: 10px 12px; }
+    .stat .label { color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.03em; }
+    .stat .value { font-size: 1.25rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .error-banner {
+      margin-top: 10px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: rgba(239, 71, 111, 0.15);
+      color: var(--danger);
+      font-size: 0.9rem;
+    }
+    .slider-field { display: grid; gap: 6px; margin-top: 14px; }
+    .slider-field label { display: flex; justify-content: space-between; font-size: 0.9rem; color: var(--muted); }
+    .slider-field input[type="range"] {
+      width: 100%;
+      min-width: 0;
+      min-height: 32px;
+      padding: 0;
+      background: transparent;
+      border: none;
+    }
   </style>
 </head>
 <body>
   <main>
     <section>
       <h1>Pointer Control</h1>
-      <div class="row">
-        <input id="query" placeholder="Target name, ID, or catalog entry">
+      <form class="row" id="search-form">
+        <input
+          id="query"
+          placeholder="Target name, ID, or catalog entry"
+          autocomplete="off"
+          autocapitalize="off"
+          autocorrect="off"
+          spellcheck="false"
+          enterkeyhint="search"
+        >
         <select id="kind">
           <option value="auto">Auto</option>
           <option value="satellite">Earth satellite</option>
@@ -104,13 +155,13 @@ HTML_PAGE = """<!doctype html>
           <option value="constellation">Constellation</option>
           <option value="dso">Deep sky</option>
         </select>
-        <button onclick="searchTargets()">Search</button>
-      </div>
+        <button type="submit">Search</button>
+      </form>
     </section>
 
     <section>
       <h2>Active Status</h2>
-      <pre id="status">Loading…</pre>
+      <div id="status" class="status-empty">Loading…</div>
     </section>
 
     <section>
@@ -126,8 +177,44 @@ HTML_PAGE = """<!doctype html>
       </div>
       <ul id="presets"><li class="muted">Loading presets…</li></ul>
     </section>
+
+    <section>
+      <h2>Manual Control</h2>
+      <div class="row">
+        <button id="torque-btn" class="secondary" onclick="toggleTorque()" disabled>Torque: …</button>
+      </div>
+      <div class="slider-field">
+        <label for="az-slider"><span>Azimuth</span><span id="az-value">–°</span></label>
+        <input type="range" id="az-slider" min="0" max="360" step="0.5" disabled>
+      </div>
+      <div class="slider-field">
+        <label for="alt-slider"><span>Altitude</span><span id="alt-value">–°</span></label>
+        <input type="range" id="alt-slider" min="-90" max="90" step="0.5" disabled>
+      </div>
+      <div id="servo-status" class="status-grid" style="margin-top: 14px;"></div>
+      <div id="servo-error" class="error-banner" style="display: none;"></div>
+    </section>
   </main>
   <script>
+    let activeSpec = null;
+
+    function specKey(spec) {
+      if (!spec) return '';
+      return [spec.kind, spec.query, spec.identifier || '', spec.source || ''].join('|');
+    }
+
+    const COMPASS_POINTS = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
+    function degToCompass(deg) {
+      const normalized = ((deg % 360) + 360) % 360;
+      return COMPASS_POINTS[Math.round(normalized / 22.5) % 16];
+    }
+    function formatAzDeg(deg) {
+      return `${deg.toFixed(1)}° ${degToCompass(deg)}`;
+    }
+    function formatAltDeg(deg) {
+      return `${deg.toFixed(1)}°`;
+    }
+
     async function request(path, options) {
       const response = await fetch(path, options);
       const payload = await response.json();
@@ -137,8 +224,9 @@ HTML_PAGE = """<!doctype html>
       return payload;
     }
 
-    function renderTargetRow(result, onClickLabel, onClick) {
+    function renderTargetRow(result, onClickLabel, onClick, isActive) {
       const li = document.createElement('li');
+      if (isActive) li.classList.add('active');
       const title = document.createElement('div');
       title.textContent = `${result.display_name} [${result.kind}]`;
       li.appendChild(title);
@@ -149,18 +237,82 @@ HTML_PAGE = """<!doctype html>
         li.appendChild(meta);
       }
       const button = document.createElement('button');
-      button.textContent = onClickLabel;
+      button.textContent = isActive ? 'Tracking' : onClickLabel;
       button.onclick = onClick;
       li.appendChild(button);
       return li;
     }
 
+    function renderStatus(payload) {
+      const el = document.getElementById('status');
+      if (!payload.active_target) {
+        el.className = 'status-empty';
+        el.textContent = 'No target selected. Search above and tap Track.';
+        return;
+      }
+      const state = payload.state;
+      el.className = '';
+      el.innerHTML = '';
+
+      const head = document.createElement('div');
+      head.className = 'status-head';
+      const name = document.createElement('div');
+      name.className = 'status-name';
+      name.textContent = state ? state.display_name : payload.active_target.query;
+      head.appendChild(name);
+      if (state) {
+        const badge = document.createElement('span');
+        badge.className = `badge ${state.is_visible ? 'up' : 'down'}`;
+        badge.textContent = state.is_visible ? 'Above horizon' : 'Below horizon';
+        head.appendChild(badge);
+      }
+      el.appendChild(head);
+
+      if (state) {
+        const grid = document.createElement('div');
+        grid.className = 'status-grid';
+        const stats = [
+          ['Azimuth', formatAzDeg(state.az_deg)],
+          ['Altitude', formatAltDeg(state.alt_deg)],
+        ];
+        if (state.distance != null) {
+          stats.push(['Distance', `${state.distance.toFixed(2)} ${state.distance_unit || ''}`.trim()]);
+        }
+        stats.push(['Kind', payload.active_target.kind]);
+        for (const [label, value] of stats) {
+          const stat = document.createElement('div');
+          stat.className = 'stat';
+          stat.innerHTML = `<div class="label">${label}</div><div class="value">${value}</div>`;
+          grid.appendChild(stat);
+        }
+        el.appendChild(grid);
+      }
+
+      if (!payload.servo_enabled) {
+        const note = document.createElement('div');
+        note.className = 'muted';
+        note.style.marginTop = '10px';
+        note.textContent = 'Servo output is disabled (preview only).';
+        el.appendChild(note);
+      }
+
+      if (payload.error) {
+        const err = document.createElement('div');
+        err.className = 'error-banner';
+        err.textContent = payload.error;
+        el.appendChild(err);
+      }
+    }
+
     async function refreshStatus() {
       try {
         const payload = await request('/api/status');
-        document.getElementById('status').textContent = JSON.stringify(payload, null, 2);
+        activeSpec = payload.active_target;
+        renderStatus(payload);
       } catch (error) {
-        document.getElementById('status').textContent = error.message;
+        const el = document.getElementById('status');
+        el.className = 'status-empty';
+        el.textContent = error.message;
       }
     }
 
@@ -175,6 +327,7 @@ HTML_PAGE = """<!doctype html>
         }
         for (const preset of payload.presets) {
           const li = document.createElement('li');
+          if (specKey(preset.spec) === specKey(activeSpec)) li.classList.add('active');
           li.innerHTML = `<strong>${preset.name}</strong><div class="muted">${preset.spec.kind}: ${preset.spec.query}</div>`;
           const row = document.createElement('div');
           row.className = 'row';
@@ -184,6 +337,7 @@ HTML_PAGE = """<!doctype html>
           activate.onclick = async () => {
             await request(`/api/presets/${encodeURIComponent(preset.name)}/activate`, { method: 'POST' });
             await refreshStatus();
+            await refreshPresets();
           };
           row.appendChild(activate);
 
@@ -207,27 +361,30 @@ HTML_PAGE = """<!doctype html>
       const query = document.getElementById('query').value.trim();
       const kind = document.getElementById('kind').value;
       if (!query) return;
-      const payload = await request(`/api/search?q=${encodeURIComponent(query)}&kind=${encodeURIComponent(kind)}`);
       const list = document.getElementById('results');
+      list.innerHTML = '<li class="muted">Searching…</li>';
+      const payload = await request(`/api/search?q=${encodeURIComponent(query)}&kind=${encodeURIComponent(kind)}`);
       list.innerHTML = '';
       if (!payload.matches.length) {
         list.innerHTML = '<li class="muted">No matches.</li>';
         return;
       }
       for (const result of payload.matches) {
+        const resultSpec = {
+          kind: result.kind,
+          query: result.query,
+          identifier: result.identifier,
+          source: result.source,
+        };
         list.appendChild(renderTargetRow(result, 'Track', async () => {
           await request('/api/active-target', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ spec: {
-              kind: result.kind,
-              query: result.query,
-              identifier: result.identifier,
-              source: result.source,
-            }})
+            body: JSON.stringify({ spec: resultSpec })
           });
           await refreshStatus();
-        }));
+          await refreshPresets();
+        }, specKey(resultSpec) === specKey(activeSpec)));
       }
     }
 
@@ -243,9 +400,170 @@ HTML_PAGE = """<!doctype html>
       await refreshPresets();
     }
 
+    document.getElementById('search-form').addEventListener('submit', (event) => {
+      event.preventDefault();
+      searchTargets().catch((error) => {
+        const list = document.getElementById('results');
+        list.innerHTML = `<li class="muted">${error.message}</li>`;
+      });
+    });
+
+    const azSlider = document.getElementById('az-slider');
+    const altSlider = document.getElementById('alt-slider');
+    const torqueBtn = document.getElementById('torque-btn');
+    let sliderActive = false;
+    let sliderDirty = false;
+    let lastSliderSend = 0;
+
+    function setTorqueButtonLabel(enabled) {
+      torqueBtn.textContent = enabled ? 'Torque: ON (tap to disable)' : 'Torque: OFF (tap to enable)';
+      torqueBtn.className = enabled ? 'danger' : 'secondary';
+      torqueBtn.dataset.enabled = String(enabled);
+    }
+
+    async function toggleTorque() {
+      const enabling = torqueBtn.dataset.enabled !== 'true';
+      await request('/api/servo/torque', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: enabling })
+      });
+      setTorqueButtonLabel(enabling);
+    }
+
+    function sendManualPoint() {
+      const az = parseFloat(azSlider.value);
+      const alt = parseFloat(altSlider.value);
+      document.getElementById('az-value').textContent = formatAzDeg(az);
+      document.getElementById('alt-value').textContent = formatAltDeg(alt);
+      const err = document.getElementById('servo-error');
+      request('/api/servo/point', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ az_deg: az, alt_deg: alt })
+      }).then((payload) => {
+        const command = payload.command;
+        if (command.az_clamped || command.alt_clamped) {
+          err.style.display = '';
+          err.textContent = `Requested position exceeds configured limits; clamped to az=${formatAzDeg(command.az_cmd_deg)}, alt=${formatAltDeg(command.alt_cmd_deg)}.`;
+        } else {
+          err.style.display = 'none';
+        }
+      }).catch((error) => {
+        err.style.display = '';
+        err.textContent = error.message;
+      });
+    }
+
+    function onSliderInput() {
+      sliderActive = true;
+      const now = Date.now();
+      if (now - lastSliderSend < 150) {
+        sliderDirty = true;
+        return;
+      }
+      lastSliderSend = now;
+      sliderDirty = false;
+      sendManualPoint();
+    }
+
+    function onSliderRelease() {
+      lastSliderSend = Date.now();
+      sliderDirty = false;
+      sendManualPoint();
+      sliderActive = false;
+      refreshStatus();
+      refreshPresets();
+    }
+
+    for (const [slider, valueEl, formatter] of [[azSlider, 'az-value', formatAzDeg], [altSlider, 'alt-value', formatAltDeg]]) {
+      slider.addEventListener('input', () => {
+        document.getElementById(valueEl).textContent = formatter(parseFloat(slider.value));
+        onSliderInput();
+      });
+      slider.addEventListener('change', onSliderRelease);
+      slider.addEventListener('pointerdown', () => { sliderActive = true; });
+    }
+
+    setInterval(() => {
+      if (sliderDirty && Date.now() - lastSliderSend >= 150) {
+        lastSliderSend = Date.now();
+        sliderDirty = false;
+        sendManualPoint();
+      }
+    }, 150);
+
+    function renderServoStatus(payload) {
+      const grid = document.getElementById('servo-status');
+      const err = document.getElementById('servo-error');
+      grid.innerHTML = '';
+
+      if (!payload.available) {
+        torqueBtn.disabled = true;
+        azSlider.disabled = true;
+        altSlider.disabled = true;
+        setTorqueButtonLabel(false);
+        grid.innerHTML = '<div class="muted">Servo output is disabled on the server (--disable-servo).</div>';
+        err.style.display = 'none';
+        return;
+      }
+
+      torqueBtn.disabled = false;
+      azSlider.disabled = false;
+      altSlider.disabled = false;
+
+      const bothTorqueOn = payload.base.torque_enabled && payload.alt.torque_enabled;
+      setTorqueButtonLabel(bothTorqueOn);
+
+      if (!sliderActive) {
+        azSlider.value = payload.base.position_deg;
+        altSlider.value = payload.alt.position_deg;
+        document.getElementById('az-value').textContent = formatAzDeg(payload.base.position_deg);
+        document.getElementById('alt-value').textContent = formatAltDeg(payload.alt.position_deg);
+      }
+
+      const stats = [
+        ['Az angle', formatAzDeg(payload.base.position_deg)],
+        ['Az temp', `${payload.base.temperature_c}°C`],
+        ['Az voltage', `${payload.base.voltage_v.toFixed(1)} V`],
+        ['Az torque', payload.base.torque_enabled ? 'On' : 'Off'],
+        ['Alt angle', formatAltDeg(payload.alt.position_deg)],
+        ['Alt temp', `${payload.alt.temperature_c}°C`],
+        ['Alt voltage', `${payload.alt.voltage_v.toFixed(1)} V`],
+        ['Alt torque', payload.alt.torque_enabled ? 'On' : 'Off'],
+      ];
+      for (const [label, value] of stats) {
+        const stat = document.createElement('div');
+        stat.className = 'stat';
+        stat.innerHTML = `<div class="label">${label}</div><div class="value">${value}</div>`;
+        grid.appendChild(stat);
+      }
+
+      const hwError = payload.base.hardware_error_status || payload.alt.hardware_error_status;
+      if (hwError) {
+        err.style.display = '';
+        err.textContent = `Servo hardware error status: base=${payload.base.hardware_error_status} alt=${payload.alt.hardware_error_status}`;
+      } else {
+        err.style.display = 'none';
+      }
+    }
+
+    async function refreshServoStatus() {
+      try {
+        const payload = await request('/api/servo/status');
+        renderServoStatus(payload);
+      } catch (error) {
+        const err = document.getElementById('servo-error');
+        err.style.display = '';
+        err.textContent = error.message;
+      }
+    }
+
     refreshStatus();
     refreshPresets();
+    refreshServoStatus();
     setInterval(refreshStatus, 1500);
+    setInterval(refreshServoStatus, 3000);
   </script>
 </body>
 </html>
@@ -280,6 +598,7 @@ class PointerTrackingService:
         self._last_command = None
         self._last_error = None
         self._lock = threading.Lock()
+        self._pointer_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
 
@@ -355,6 +674,34 @@ class PointerTrackingService:
                 return
         raise RuntimeError(f"Preset '{name}' was not found.")
 
+    def set_torque_enabled(self, enabled: bool):
+        if self._pointer is None:
+            raise RuntimeError("Servo output is disabled (--disable-servo).")
+        with self._pointer_lock:
+            self._pointer.set_torque_enabled(bool(enabled))
+
+    def manual_point(self, az_deg: float, alt_deg: float) -> dict:
+        if self._pointer is None:
+            raise RuntimeError("Servo output is disabled (--disable-servo).")
+        with self._lock:
+            self._active_spec = None
+            self._active_target = None
+        with self._pointer_lock:
+            command = self._pointer.point(float(az_deg), float(alt_deg))
+        with self._lock:
+            self._last_command = command
+            self._last_state = None
+            self._last_error = None
+        return command
+
+    def read_servo_status(self) -> dict:
+        if self._pointer is None:
+            return {"available": False}
+        with self._pointer_lock:
+            status = self._pointer.read_status()
+        status["available"] = True
+        return status
+
     def _run_loop(self):
         while not self._stop_event.wait(self.update_seconds):
             with self._lock:
@@ -372,7 +719,8 @@ class PointerTrackingService:
                     state = active_target.state_at(target_time, self._observer_context)
                 command = None
                 if self._pointer is not None:
-                    command = self._pointer.point(state.az_deg, state.alt_deg)
+                    with self._pointer_lock:
+                        command = self._pointer.point(state.az_deg, state.alt_deg)
                 with self._lock:
                     self._active_target = active_target
                     self._last_state = state
@@ -381,6 +729,18 @@ class PointerTrackingService:
             except Exception as exc:
                 with self._lock:
                     self._last_error = str(exc)
+
+
+def _detect_lan_ip() -> str | None:
+    """Best-effort guess at this machine's LAN IP (no packets actually sent)."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("8.8.8.8", 80))
+        return sock.getsockname()[0]
+    except OSError:
+        return None
+    finally:
+        sock.close()
 
 
 def serve_web_app(
@@ -449,6 +809,13 @@ def serve_web_app(
                 self._send_json({"presets": service.list_presets()})
                 return
 
+            if parsed.path == "/api/servo/status":
+                try:
+                    self._send_json(service.read_servo_status())
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+
             self._send_json({"error": "Not found."}, status=HTTPStatus.NOT_FOUND)
 
         def do_POST(self):
@@ -470,6 +837,18 @@ def serve_web_app(
                     name = parsed.path[len("/api/presets/"):-len("/activate")].strip("/")
                     service.activate_preset(name)
                     self._send_json({"ok": True})
+                    return
+
+                if parsed.path == "/api/servo/torque":
+                    payload = self._read_json()
+                    service.set_torque_enabled(bool(payload["enabled"]))
+                    self._send_json({"ok": True})
+                    return
+
+                if parsed.path == "/api/servo/point":
+                    payload = self._read_json()
+                    command = service.manual_point(payload["az_deg"], payload["alt_deg"])
+                    self._send_json({"ok": True, "command": command})
                     return
             except AmbiguousTargetError as exc:
                 self._send_json(
@@ -500,6 +879,10 @@ def serve_web_app(
     server = ThreadingHTTPServer((host, port), Handler)
     try:
         print(f"Serving pointer control UI at http://{host}:{port}")
+        if host in ("0.0.0.0", "::"):
+            lan_ip = _detect_lan_ip()
+            if lan_ip:
+                print(f"  From your phone (same network): http://{lan_ip}:{port}")
         server.serve_forever()
     finally:
         server.server_close()

@@ -84,12 +84,17 @@ python3 main.py --target Mars --target-kind solar-system --az-min-deg 0 --az-max
 Earth satellites render on an Earth ground-track map. All other targets render in an azimuth/altitude sky view.
 
 ## Web control
-Run the local web interface:
+Run the web interface on the Pi:
 ```
 python3 main.py --serve
 ```
 
-By default it starts at:
+By default it binds to `0.0.0.0:8765`, so it's reachable both locally and from any device on the same network (e.g. your phone). On startup it prints both URLs, e.g.:
 ```
-http://127.0.0.1:8765
+Serving pointer control UI at http://0.0.0.0:8765
+  From your phone (same network): http://192.168.1.42:8765
 ```
+
+Open that second URL in your phone's browser to search for targets (satellites, planets, stars, constellations, deep-sky objects, spacecraft) and tap **Track** to point at one. Save frequently-used targets as presets for one-tap recall.
+
+To restrict access to just the Pi itself, pass `--host 127.0.0.1`. There is no authentication, so anyone on your network can control the pointer while the server is running — fine for a home LAN, but avoid exposing the port to the public internet (e.g. via router port-forwarding) without adding your own access control.

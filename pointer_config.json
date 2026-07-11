@@ -1,0 +1,29 @@
+{
+  "observer": {
+    "elevation_m": 0.0,
+    "lat": -36.8485,
+    "lon": 174.7633
+  },
+  "servo": {
+    "alt_dir": 1,
+    "alt_id": 3,
+    "alt_max_deg": 90.0,
+    "alt_min_deg": -90.0,
+    "alt_offset_deg": 0.0,
+    "alt_reference_alt_deg": 0.0,
+    "alt_reference_ticks": -1548,
+    "alt_slew_deg_per_s": 20.0,
+    "az_max_deg": 360.0,
+    "az_min_deg": 0.0,
+    "az_offset_deg": 0.0,
+    "base_dir": -1,
+    "base_id": 2,
+    "base_reference_az_deg": 0.0,
+    "base_reference_ticks": 3233,
+    "base_slew_deg_per_s": 20.0,
+    "baud": 115200,
+    "port": "/dev/ttyACM0",
+    "ticks_per_rev": 4096.0
+  },
+  "version": 1
+}
