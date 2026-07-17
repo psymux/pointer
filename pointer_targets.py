@@ -187,6 +187,16 @@ DEEP_SKY_OBJECTS = [
     },
 ]
 
+# Horizons' name-search index (horizons_lookup.api) can lag behind objects
+# that already resolve fine via the ephemeris system itself, e.g. newly
+# designated spacecraft. These are known, individually resolvable by a
+# direct COMMAND query (verified manually) but absent from that search
+# index, so list them here to keep them findable.
+KNOWN_SPACECRAFT = [
+    {"display_name": "ESCAPADE-Blue", "spkid": "-9"},
+    {"display_name": "ESCAPADE-Gold", "spkid": "-10"},
+]
+
 
 def _normalize_name(value: str) -> str:
     return "".join(ch.lower() for ch in value if ch.isalnum())
@@ -666,7 +676,25 @@ class TargetResolver:
                     description=row.get("pdes"),
                 )
             )
-        return matches
+
+        needle = _normalize_name(query)
+        seen = {match.identifier for match in matches}
+        for entry in KNOWN_SPACECRAFT:
+            if entry["spkid"] in seen:
+                continue
+            if needle in _normalize_name(entry["display_name"]):
+                matches.append(
+                    TargetMatch(
+                        kind="spacecraft",
+                        query=entry["display_name"],
+                        display_name=entry["display_name"],
+                        identifier=entry["spkid"],
+                        source="curated",
+                        description="Not yet in JPL's spacecraft search index; resolved directly.",
+                    )
+                )
+
+        return matches[:limit]
 
     def _search_satellites(self, query: str, *, limit: int) -> list[TargetMatch]:
         if query.strip().isdigit():
@@ -820,10 +848,18 @@ class TargetResolver:
         if payload is not None and "text" in payload:
             return payload["text"]
         response = requests.get(url, timeout=30)
-        response.raise_for_status()
-        payload = {"text": response.text}
-        self.cache.save_json(bucket, key, payload)
-        return response.text
+        if response.status_code == 404:
+            # Celestrak returns 404 with "No GP data found" for a query that
+            # matched nothing, not a real error; treat it as an empty result
+            # so callers (e.g. the "auto" search fan-out) see zero matches
+            # instead of an unhandled exception that would hide results
+            # already found under other target kinds.
+            text = ""
+        else:
+            response.raise_for_status()
+            text = response.text
+        self.cache.save_json(bucket, key, {"text": text})
+        return text
 
     def _cached_json_request(
         self,
