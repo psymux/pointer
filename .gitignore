@@ -205,3 +205,6 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# Space-Track.org credentials (plaintext username/password)
+spacetrack_credentials.json

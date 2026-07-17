@@ -157,6 +157,7 @@ HTML_PAGE = """<!doctype html>
         </select>
         <button type="submit">Search</button>
       </form>
+      <div id="action-error" class="error-banner" style="display: none;"></div>
     </section>
 
     <section>
@@ -194,6 +195,17 @@ HTML_PAGE = """<!doctype html>
       <div id="servo-status" class="status-grid" style="margin-top: 14px;"></div>
       <div id="servo-error" class="error-banner" style="display: none;"></div>
     </section>
+
+    <section>
+      <h2>Space-Track.org Credentials</h2>
+      <div id="spacetrack-status" class="muted">Loading…</div>
+      <form class="row" id="spacetrack-form" style="margin-top: 10px;">
+        <input id="spacetrack-identity" placeholder="Username or email" autocomplete="off">
+        <input id="spacetrack-password" type="password" placeholder="Password" autocomplete="off">
+        <button type="submit">Save</button>
+      </form>
+      <div id="spacetrack-error" class="error-banner" style="display: none;"></div>
+    </section>
   </main>
   <script>
     let activeSpec = null;
@@ -201,6 +213,15 @@ HTML_PAGE = """<!doctype html>
     function specKey(spec) {
       if (!spec) return '';
       return [spec.kind, spec.query, spec.identifier || '', spec.source || ''].join('|');
+    }
+
+    function showActionError(message) {
+      const el = document.getElementById('action-error');
+      el.textContent = message;
+      el.style.display = '';
+    }
+    function clearActionError() {
+      document.getElementById('action-error').style.display = 'none';
     }
 
     const COMPASS_POINTS = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
@@ -335,9 +356,14 @@ HTML_PAGE = """<!doctype html>
           const activate = document.createElement('button');
           activate.textContent = 'Activate';
           activate.onclick = async () => {
-            await request(`/api/presets/${encodeURIComponent(preset.name)}/activate`, { method: 'POST' });
-            await refreshStatus();
-            await refreshPresets();
+            try {
+              await request(`/api/presets/${encodeURIComponent(preset.name)}/activate`, { method: 'POST' });
+              clearActionError();
+              await refreshStatus();
+              await refreshPresets();
+            } catch (error) {
+              showActionError(`Couldn't activate preset '${preset.name}': ${error.message}`);
+            }
           };
           row.appendChild(activate);
 
@@ -345,8 +371,13 @@ HTML_PAGE = """<!doctype html>
           remove.className = 'danger';
           remove.textContent = 'Delete';
           remove.onclick = async () => {
-            await request(`/api/presets/${encodeURIComponent(preset.name)}`, { method: 'DELETE' });
-            await refreshPresets();
+            try {
+              await request(`/api/presets/${encodeURIComponent(preset.name)}`, { method: 'DELETE' });
+              clearActionError();
+              await refreshPresets();
+            } catch (error) {
+              showActionError(`Couldn't delete preset '${preset.name}': ${error.message}`);
+            }
           };
           row.appendChild(remove);
           li.appendChild(row);
@@ -377,13 +408,18 @@ HTML_PAGE = """<!doctype html>
           source: result.source,
         };
         list.appendChild(renderTargetRow(result, 'Track', async () => {
-          await request('/api/active-target', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ spec: resultSpec })
-          });
-          await refreshStatus();
-          await refreshPresets();
+          try {
+            await request('/api/active-target', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ spec: resultSpec })
+            });
+            clearActionError();
+            await refreshStatus();
+            await refreshPresets();
+          } catch (error) {
+            showActionError(`Couldn't track ${result.display_name}: ${error.message}`);
+          }
         }, specKey(resultSpec) === specKey(activeSpec)));
       }
     }
@@ -391,13 +427,18 @@ HTML_PAGE = """<!doctype html>
     async function savePreset() {
       const name = document.getElementById('preset-name').value.trim();
       if (!name) return;
-      await request('/api/presets', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name })
-      });
-      document.getElementById('preset-name').value = '';
-      await refreshPresets();
+      try {
+        await request('/api/presets', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name })
+        });
+        clearActionError();
+        document.getElementById('preset-name').value = '';
+        await refreshPresets();
+      } catch (error) {
+        showActionError(`Couldn't save preset: ${error.message}`);
+      }
     }
 
     document.getElementById('search-form').addEventListener('submit', (event) => {
@@ -423,12 +464,17 @@ HTML_PAGE = """<!doctype html>
 
     async function toggleTorque() {
       const enabling = torqueBtn.dataset.enabled !== 'true';
-      await request('/api/servo/torque', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled: enabling })
-      });
-      setTorqueButtonLabel(enabling);
+      try {
+        await request('/api/servo/torque', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: enabling })
+        });
+        clearActionError();
+        setTorqueButtonLabel(enabling);
+      } catch (error) {
+        showActionError(`Couldn't toggle torque: ${error.message}`);
+      }
     }
 
     function sendManualPoint() {
@@ -559,9 +605,42 @@ HTML_PAGE = """<!doctype html>
       }
     }
 
+    async function refreshSpacetrackStatus() {
+      const el = document.getElementById('spacetrack-status');
+      try {
+        const payload = await request('/api/spacetrack/credentials');
+        el.textContent = payload.configured
+          ? `Configured as ${payload.identity}. Used as a fallback when Celestrak has no data for a search.`
+          : 'Not configured. Satellite search only uses Celestrak (no fallback for very new, rare, or docked objects).';
+      } catch (error) {
+        el.textContent = error.message;
+      }
+    }
+
+    document.getElementById('spacetrack-form').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const identity = document.getElementById('spacetrack-identity').value.trim();
+      const password = document.getElementById('spacetrack-password').value;
+      const err = document.getElementById('spacetrack-error');
+      try {
+        await request('/api/spacetrack/credentials', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ identity, password })
+        });
+        err.style.display = 'none';
+        document.getElementById('spacetrack-password').value = '';
+        await refreshSpacetrackStatus();
+      } catch (error) {
+        err.style.display = '';
+        err.textContent = error.message;
+      }
+    });
+
     refreshStatus();
     refreshPresets();
     refreshServoStatus();
+    refreshSpacetrackStatus();
     setInterval(refreshStatus, 1500);
     setInterval(refreshServoStatus, 3000);
   </script>
@@ -702,6 +781,12 @@ class PointerTrackingService:
         status["available"] = True
         return status
 
+    def get_spacetrack_status(self) -> dict:
+        return self.resolver.get_spacetrack_status()
+
+    def set_spacetrack_credentials(self, identity: str, password: str) -> None:
+        self.resolver.set_spacetrack_credentials(identity, password)
+
     def _run_loop(self):
         while not self._stop_event.wait(self.update_seconds):
             with self._lock:
@@ -816,6 +901,10 @@ def serve_web_app(
                     self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
                 return
 
+            if parsed.path == "/api/spacetrack/credentials":
+                self._send_json(service.get_spacetrack_status())
+                return
+
             self._send_json({"error": "Not found."}, status=HTTPStatus.NOT_FOUND)
 
         def do_POST(self):
@@ -849,6 +938,12 @@ def serve_web_app(
                     payload = self._read_json()
                     command = service.manual_point(payload["az_deg"], payload["alt_deg"])
                     self._send_json({"ok": True, "command": command})
+                    return
+
+                if parsed.path == "/api/spacetrack/credentials":
+                    payload = self._read_json()
+                    service.set_spacetrack_credentials(payload.get("identity", ""), payload.get("password", ""))
+                    self._send_json({"ok": True})
                     return
             except AmbiguousTargetError as exc:
                 self._send_json(

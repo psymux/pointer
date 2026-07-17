@@ -658,6 +658,11 @@ def main():
         help="Path to an equirectangular Earth texture (will download if missing).",
     )
     parser.add_argument("--cache-dir", default=None, help="Cache directory for catalogs and ephemerides.")
+    parser.add_argument(
+        "--spacetrack-credentials",
+        default=None,
+        help="Path to Space-Track.org credentials JSON (used as a fallback when Celestrak has no data).",
+    )
     parser.add_argument("--serve", action="store_true", help="Start the local web control interface.")
     parser.add_argument("--host", default="0.0.0.0", help="Bind address for --serve.")
     parser.add_argument("--port", type=int, default=8765, help="Port for --serve.")
@@ -685,7 +690,12 @@ def main():
     parser.add_argument("--disable-servo", action="store_true", help="Disable servo output.")
     args = parser.parse_args()
 
-    resolver = TargetResolver(cache_dir=pathlib.Path(args.cache_dir).expanduser() if args.cache_dir else None)
+    resolver = TargetResolver(
+        cache_dir=pathlib.Path(args.cache_dir).expanduser() if args.cache_dir else None,
+        spacetrack_credentials_path=(
+            pathlib.Path(args.spacetrack_credentials).expanduser() if args.spacetrack_credentials else None
+        ),
+    )
     config_path = pathlib.Path(args.config)
     try:
         config = load_pointer_config(config_path)

@@ -12,6 +12,9 @@ from urllib.parse import quote_plus
 
 import numpy as np
 import requests
+import spacetrack.operators as st_op
+from spacetrack import SpaceTrackClient
+from spacetrack.base import AuthenticationError
 from skyfield import named_stars
 from skyfield.api import (
     Loader,
@@ -30,6 +33,8 @@ HORIZONS_LOOKUP_URL = "https://ssd.jpl.nasa.gov/api/horizons_lookup.api"
 DEFAULT_CACHE_DIR = pathlib.Path.home() / ".cache" / "pointer"
 TLE_CACHE_TTL_SECONDS = 6 * 3600
 LOOKUP_CACHE_TTL_SECONDS = 24 * 3600
+SPACETRACK_CACHE_TTL_SECONDS = 3600  # Space-Track asks for at most hourly TLE polling
+DEFAULT_SPACETRACK_CREDENTIALS_PATH = pathlib.Path("spacetrack_credentials.json")
 SPACECRAFT_WINDOW_HOURS = 12
 SPACECRAFT_STEP_MINUTES = 5
 
@@ -247,6 +252,23 @@ def _parse_tle_triplets(text: str) -> list[dict[str, str]]:
         if line1.startswith("1 ") and line2.startswith("2 "):
             triplets.append({"name": name, "line1": line1, "line2": line2})
     return triplets
+
+
+_ALPHA5_LETTERS = "ABCDEFGHJKLMNPQRSTUVWXYZ"  # skips I and O to avoid confusion with 1 and 0
+
+
+def _decode_alpha5_catnr(raw: str) -> str:
+    """Decode a TLE catalog-number field, expanding Alpha-5 if present.
+
+    The classic TLE format only has 5 characters for the catalog number, so
+    numbers >= 100000 replace the leading digit with a letter (e.g. 'A0057'
+    -> 100057, since A=10). Query APIs (Celestrak's CATNR, Space-Track's
+    norad_cat_id) always want the real decimal number, not this encoding.
+    """
+    raw = raw.strip()
+    if raw and raw[0].isalpha():
+        return str(10 + _ALPHA5_LETTERS.index(raw[0].upper())) + raw[1:]
+    return raw
 
 
 def _json_default(value: Any) -> Any:
@@ -482,7 +504,11 @@ class HorizonsSpacecraftTarget(ResolvedTarget):
 
 
 class TargetResolver:
-    def __init__(self, cache_dir: pathlib.Path | None = None):
+    def __init__(
+        self,
+        cache_dir: pathlib.Path | None = None,
+        spacetrack_credentials_path: pathlib.Path | None = None,
+    ):
         self.cache_dir = pathlib.Path(cache_dir or DEFAULT_CACHE_DIR)
         self.cache = CacheStore(self.cache_dir)
         self.loader = Loader(str(self.cache_dir / "skyfield"))
@@ -491,6 +517,11 @@ class TargetResolver:
         self._constellation_centroids = None
         self._constellation_names = dict(load_constellation_names())
         self._deep_sky_index = self._build_alias_index(DEEP_SKY_OBJECTS)
+        self.spacetrack_credentials_path = pathlib.Path(
+            spacetrack_credentials_path or DEFAULT_SPACETRACK_CREDENTIALS_PATH
+        )
+        self._spacetrack_client = None
+        self._spacetrack_client_creds = None
 
     def build_observer_context(self, observer_cfg: dict[str, float]) -> ObserverContext:
         surface = wgs84.latlon(
@@ -698,12 +729,20 @@ class TargetResolver:
 
     def _search_satellites(self, query: str, *, limit: int) -> list[TargetMatch]:
         if query.strip().isdigit():
+            catnr = query.strip()
+            try:
+                triplet = self._fetch_tle_by_catnr(catnr)
+            except TargetResolutionError:
+                # No live TLE for this catalog number (e.g. decayed debris,
+                # or an unassigned number) - report zero matches instead of
+                # a search result that can never actually be tracked.
+                return []
             return [
                 TargetMatch(
                     kind="satellite",
-                    query=query.strip(),
-                    display_name=f"NORAD {query.strip()}",
-                    identifier=query.strip(),
+                    query=catnr,
+                    display_name=triplet["name"],
+                    identifier=catnr,
                     source="celestrak",
                 )
             ]
@@ -716,16 +755,21 @@ class TargetResolver:
             ttl_seconds=TLE_CACHE_TTL_SECONDS,
         )
         triplets = _parse_tle_triplets(payload)
+        source = "celestrak"
+        if not triplets:
+            triplets = self._fetch_spacetrack_gp(object_name=st_op.like(f"%{query.strip()}%"), limit=limit)
+            source = "spacetrack"
+
         matches = []
         for triplet in triplets[:limit]:
-            catnr = triplet["line1"][2:7].strip()
+            catnr = _decode_alpha5_catnr(triplet["line1"][2:7])
             matches.append(
                 TargetMatch(
                     kind="satellite",
                     query=triplet["name"],
                     display_name=triplet["name"],
                     identifier=catnr,
-                    source="celestrak",
+                    source=source,
                 )
             )
         return matches
@@ -879,6 +923,102 @@ class TargetResolver:
         self.cache.save_json(bucket, key, payload)
         return payload
 
+    def get_spacetrack_status(self) -> dict[str, Any]:
+        creds = self._read_spacetrack_credentials()
+        return {"configured": creds is not None, "identity": creds[0] if creds else None}
+
+    def set_spacetrack_credentials(self, identity: str, password: str) -> None:
+        identity = identity.strip()
+        password = password.strip()
+        if not identity or not password:
+            raise ValueError("Both identity and password are required.")
+
+        client = SpaceTrackClient(identity=identity, password=password)
+        try:
+            client.gp(norad_cat_id=25544, limit=1)
+        except AuthenticationError as exc:
+            raise ValueError("Space-Track rejected these credentials.") from exc
+        except Exception as exc:
+            raise ValueError(f"Could not verify Space-Track credentials: {exc}") from exc
+
+        path = self.spacetrack_credentials_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"identity": identity, "password": password}, indent=2) + "\n")
+        path.chmod(0o600)
+        self._spacetrack_client = client
+        self._spacetrack_client_creds = (identity, password)
+
+    def _read_spacetrack_credentials(self) -> tuple[str, str] | None:
+        path = self.spacetrack_credentials_path
+        if not path.exists():
+            return None
+        try:
+            payload = json.loads(path.read_text())
+        except (json.JSONDecodeError, OSError):
+            return None
+        identity = payload.get("identity")
+        password = payload.get("password")
+        if not identity or not password:
+            return None
+        return identity, password
+
+    def _spacetrack_client_instance(self) -> SpaceTrackClient | None:
+        creds = self._read_spacetrack_credentials()
+        if creds is None:
+            return None
+        if creds != self._spacetrack_client_creds:
+            identity, password = creds
+            self._spacetrack_client = SpaceTrackClient(identity=identity, password=password)
+            self._spacetrack_client_creds = creds
+        return self._spacetrack_client
+
+    def _fetch_spacetrack_gp(self, **filters: Any) -> list[dict[str, str]]:
+        """Fall back to Space-Track's full catalog when Celestrak has nothing.
+
+        Space-Track asks callers to poll for TLEs at most hourly, so results
+        are cached the same as any other lookup. Any failure here (no
+        credentials configured, bad credentials, network error, rate limit)
+        is treated as "no fallback data available" rather than raised, since
+        this is only ever a supplement to the primary Celestrak lookups.
+        """
+        client = self._spacetrack_client_instance()
+        if client is None:
+            return []
+
+        # decay_date=null-val restricts to objects still on orbit. Unlike
+        # Celestrak's feed (which only ever serves current objects), the raw
+        # gp class returns the last known elements for *any* matching name,
+        # including ones that decayed years ago - without this, a query for
+        # e.g. "Progress MS-29" can return a long-dead vehicle that happens
+        # to share a name with the current one. Folded into the query dict
+        # (rather than passed separately) so it's part of the cache key too.
+        query = {"decay_date": "null-val", **filters}
+        cache_key = _format_cache_key("-".join(f"{k}={v}" for k, v in sorted(query.items())))
+        cached = self.cache.load_json("spacetrack", cache_key, ttl_seconds=SPACETRACK_CACHE_TTL_SECONDS)
+        if cached is not None:
+            return cached
+
+        try:
+            rows = client.gp(orderby="EPOCH desc", **query)
+        except Exception:
+            return []
+
+        triplets = []
+        seen = set()
+        for row in rows:
+            norad_id = row.get("NORAD_CAT_ID")
+            if norad_id in seen:
+                continue
+            line1 = row.get("TLE_LINE1")
+            line2 = row.get("TLE_LINE2")
+            if not line1 or not line2:
+                continue
+            seen.add(norad_id)
+            triplets.append({"name": row.get("OBJECT_NAME") or f"NORAD {norad_id}", "line1": line1, "line2": line2})
+
+        self.cache.save_json("spacetrack", cache_key, triplets)
+        return triplets
+
     def _fetch_tle_by_catnr(self, catnr: str) -> dict[str, str]:
         text = self._cached_text_request(
             "tle",
@@ -887,6 +1027,8 @@ class TargetResolver:
             ttl_seconds=TLE_CACHE_TTL_SECONDS,
         )
         triplets = _parse_tle_triplets(text)
+        if not triplets:
+            triplets = self._fetch_spacetrack_gp(norad_cat_id=int(catnr), limit=1)
         if not triplets:
             raise TargetResolutionError(f"No TLE found for catalog number {catnr}.")
         return triplets[0]
@@ -901,6 +1043,8 @@ class TargetResolver:
         )
         triplets = _parse_tle_triplets(text)
         if not triplets:
+            triplets = self._fetch_spacetrack_gp(object_name=st_op.like(f"%{name.strip()}%"), limit=20)
+        if not triplets:
             raise TargetResolutionError(f"No TLE found for '{name}'.")
         exact = [triplet for triplet in triplets if _normalize_name(triplet["name"]) == _normalize_name(name)]
         if len(exact) == 1:
@@ -912,7 +1056,7 @@ class TargetResolver:
                 kind="satellite",
                 query=triplet["name"],
                 display_name=triplet["name"],
-                identifier=triplet["line1"][2:7].strip(),
+                identifier=_decode_alpha5_catnr(triplet["line1"][2:7]),
                 source="celestrak",
             )
             for triplet in triplets[:20]
