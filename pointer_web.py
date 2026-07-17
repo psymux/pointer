@@ -176,7 +176,11 @@ HTML_PAGE = """<!doctype html>
         <input id="preset-name" placeholder="Preset name">
         <button class="secondary" onclick="savePreset()">Save current target</button>
       </div>
-      <ul id="presets"><li class="muted">Loading presets…</li></ul>
+      <div class="row" style="margin-top: 10px;">
+        <button id="horizon-mode-btn" class="secondary" onclick="toggleHorizonMode()">Horizon mode: …</button>
+      </div>
+      <div id="horizon-mode-note" class="muted" style="display: none; margin-top: 6px;"></div>
+      <ul id="presets" style="margin-top: 10px;"><li class="muted">Loading presets…</li></ul>
     </section>
 
     <section>
@@ -209,6 +213,7 @@ HTML_PAGE = """<!doctype html>
   </main>
   <script>
     let activeSpec = null;
+    let horizonModeEnabled = false;
 
     function specKey(spec) {
       if (!spec) return '';
@@ -251,12 +256,31 @@ HTML_PAGE = """<!doctype html>
       const title = document.createElement('div');
       title.textContent = `${result.display_name} [${result.kind}]`;
       li.appendChild(title);
-      if (result.description) {
+
+      const metaParts = [];
+      if (result.description) metaParts.push(result.description);
+      if (result.launch_date) metaParts.push(`Launched ${result.launch_date}`);
+      if (metaParts.length) {
         const meta = document.createElement('div');
         meta.className = 'muted';
-        meta.textContent = result.description;
+        meta.textContent = metaParts.join(' — ');
         li.appendChild(meta);
       }
+
+      if (result.state) {
+        const badge = document.createElement('span');
+        badge.className = `badge ${result.state.is_visible ? 'up' : 'down'}`;
+        badge.textContent = result.state.is_visible
+          ? `Above horizon — ${formatAzDeg(result.state.az_deg)}, ${formatAltDeg(result.state.alt_deg)}`
+          : `Below horizon — ${formatAltDeg(result.state.alt_deg)}`;
+        li.appendChild(badge);
+      } else if (result.state_error) {
+        const err = document.createElement('div');
+        err.className = 'muted';
+        err.textContent = result.state_error;
+        li.appendChild(err);
+      }
+
       const button = document.createElement('button');
       button.textContent = isActive ? 'Tracking' : onClickLabel;
       button.onclick = onClick;
@@ -268,7 +292,9 @@ HTML_PAGE = """<!doctype html>
       const el = document.getElementById('status');
       if (!payload.active_target) {
         el.className = 'status-empty';
-        el.textContent = 'No target selected. Search above and tap Track.';
+        el.textContent = payload.horizon_mode
+          ? (payload.error || 'Horizon mode is on, waiting for a preset to rise above the horizon.')
+          : 'No target selected. Search above and tap Track.';
         return;
       }
       const state = payload.state;
@@ -317,6 +343,14 @@ HTML_PAGE = """<!doctype html>
         el.appendChild(note);
       }
 
+      if (payload.horizon_mode) {
+        const note = document.createElement('div');
+        note.className = 'muted';
+        note.style.marginTop = '10px';
+        note.textContent = 'Selected automatically (horizon mode) — highest-priority saved preset currently above the horizon.';
+        el.appendChild(note);
+      }
+
       if (payload.error) {
         const err = document.createElement('div');
         err.className = 'error-banner';
@@ -329,6 +363,8 @@ HTML_PAGE = """<!doctype html>
       try {
         const payload = await request('/api/status');
         activeSpec = payload.active_target;
+        horizonModeEnabled = payload.horizon_mode;
+        setHorizonModeButtonLabel(horizonModeEnabled);
         renderStatus(payload);
       } catch (error) {
         const el = document.getElementById('status');
@@ -337,21 +373,67 @@ HTML_PAGE = """<!doctype html>
       }
     }
 
+    async function reorderPreset(names, from, to) {
+      const reordered = names.slice();
+      [reordered[from], reordered[to]] = [reordered[to], reordered[from]];
+      try {
+        await request('/api/presets/reorder', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ names: reordered })
+        });
+        clearActionError();
+        await refreshPresets();
+      } catch (error) {
+        showActionError(`Couldn't reorder presets: ${error.message}`);
+      }
+    }
+
     async function refreshPresets() {
       try {
-        const payload = await request('/api/presets');
+        const payload = await request('/api/presets/status');
         const list = document.getElementById('presets');
         list.innerHTML = '';
         if (!payload.presets.length) {
           list.innerHTML = '<li class="muted">No presets saved.</li>';
           return;
         }
-        for (const preset of payload.presets) {
+        const names = payload.presets.map((preset) => preset.name);
+        payload.presets.forEach((preset, index) => {
           const li = document.createElement('li');
           if (specKey(preset.spec) === specKey(activeSpec)) li.classList.add('active');
           li.innerHTML = `<strong>${preset.name}</strong><div class="muted">${preset.spec.kind}: ${preset.spec.query}</div>`;
+
+          if (preset.state) {
+            const badge = document.createElement('span');
+            badge.className = `badge ${preset.state.is_visible ? 'up' : 'down'}`;
+            badge.textContent = preset.state.is_visible
+              ? `Above horizon — ${formatAzDeg(preset.state.az_deg)}, ${formatAltDeg(preset.state.alt_deg)}`
+              : `Below horizon — ${formatAltDeg(preset.state.alt_deg)}`;
+            li.appendChild(badge);
+          } else if (preset.error) {
+            const err = document.createElement('div');
+            err.className = 'muted';
+            err.textContent = preset.error;
+            li.appendChild(err);
+          }
+
           const row = document.createElement('div');
           row.className = 'row';
+
+          const up = document.createElement('button');
+          up.className = 'secondary';
+          up.textContent = '▲';
+          up.disabled = index === 0;
+          up.onclick = () => reorderPreset(names, index, index - 1);
+          row.appendChild(up);
+
+          const down = document.createElement('button');
+          down.className = 'secondary';
+          down.textContent = '▼';
+          down.disabled = index === names.length - 1;
+          down.onclick = () => reorderPreset(names, index, index + 1);
+          row.appendChild(down);
 
           const activate = document.createElement('button');
           activate.textContent = 'Activate';
@@ -382,9 +464,36 @@ HTML_PAGE = """<!doctype html>
           row.appendChild(remove);
           li.appendChild(row);
           list.appendChild(li);
-        }
+        });
       } catch (error) {
         document.getElementById('presets').innerHTML = `<li class="muted">${error.message}</li>`;
+      }
+    }
+
+    function setHorizonModeButtonLabel(enabled) {
+      const btn = document.getElementById('horizon-mode-btn');
+      btn.textContent = enabled ? 'Horizon mode: ON (tap to disable)' : 'Horizon mode: OFF (tap to enable)';
+      btn.className = enabled ? 'danger' : 'secondary';
+      const note = document.getElementById('horizon-mode-note');
+      note.style.display = enabled ? '' : 'none';
+      note.textContent = 'Points at the highest-priority saved preset (top of the list) that is currently above the horizon.';
+    }
+
+    async function toggleHorizonMode() {
+      const enabling = !horizonModeEnabled;
+      try {
+        await request('/api/horizon-mode', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: enabling })
+        });
+        horizonModeEnabled = enabling;
+        setHorizonModeButtonLabel(enabling);
+        clearActionError();
+        await refreshStatus();
+        await refreshPresets();
+      } catch (error) {
+        showActionError(`Couldn't toggle horizon mode: ${error.message}`);
       }
     }
 
@@ -643,6 +752,7 @@ HTML_PAGE = """<!doctype html>
     refreshSpacetrackStatus();
     setInterval(refreshStatus, 1500);
     setInterval(refreshServoStatus, 3000);
+    setInterval(refreshPresets, 5000);
   </script>
 </body>
 </html>
@@ -676,6 +786,9 @@ class PointerTrackingService:
         self._last_state = None
         self._last_command = None
         self._last_error = None
+        self._horizon_mode_enabled = False
+        self._horizon_selected_preset: str | None = None
+        self._preset_target_cache: dict[str, object] = {}
         self._lock = threading.Lock()
         self._pointer_lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -708,11 +821,26 @@ class PointerTrackingService:
                 "servo_command": self._last_command,
                 "error": self._last_error,
                 "servo_enabled": self._pointer is not None,
+                "horizon_mode": self._horizon_mode_enabled,
+                "horizon_selected_preset": self._horizon_selected_preset,
             }
 
     def search(self, query: str, kind: str) -> list[dict]:
         matches = self.resolver.search(query, kind=kind)
-        return [asdict(match) for match in matches]
+        target_time = self.resolver.ts.now()
+        results = []
+        for match in matches:
+            entry = asdict(match)
+            entry["state"] = None
+            entry["state_error"] = None
+            try:
+                spec = TargetSpec(kind=match.kind, query=match.query, source=match.source, identifier=match.identifier)
+                target = self.resolver.resolve(spec, self.observer_cfg)
+                entry["state"] = target.state_at(target_time, self._observer_context).as_dict()
+            except Exception as exc:
+                entry["state_error"] = str(exc)
+            results.append(entry)
+        return results
 
     def set_active_target(self, spec_payload: dict):
         spec = TargetSpec(
@@ -723,6 +851,8 @@ class PointerTrackingService:
         )
         target = self.resolver.resolve(spec, self.observer_cfg)
         with self._lock:
+            self._horizon_mode_enabled = False
+            self._horizon_selected_preset = None
             self._active_spec = spec
             self._active_target = target
             self._last_error = None
@@ -745,6 +875,7 @@ class PointerTrackingService:
     def delete_preset(self, name: str):
         presets = [preset for preset in self.list_presets() if preset["name"] != name]
         self.preset_store.write_text(json.dumps({"presets": presets}, indent=2, sort_keys=True) + "\n")
+        self._preset_target_cache.pop(name, None)
 
     def activate_preset(self, name: str):
         for preset in self.list_presets():
@@ -752,6 +883,67 @@ class PointerTrackingService:
                 self.set_active_target(preset["spec"])
                 return
         raise RuntimeError(f"Preset '{name}' was not found.")
+
+    def reorder_presets(self, names: list[str]):
+        presets = self.list_presets()
+        by_name = {preset["name"]: preset for preset in presets}
+        if set(names) != set(by_name):
+            raise RuntimeError("Reorder list must contain exactly the current preset names.")
+        reordered = [by_name[name] for name in names]
+        self.preset_store.write_text(json.dumps({"presets": reordered}, indent=2, sort_keys=True) + "\n")
+
+    def set_horizon_mode(self, enabled: bool):
+        with self._lock:
+            self._horizon_mode_enabled = bool(enabled)
+            if enabled:
+                self._active_spec = None
+                self._active_target = None
+            else:
+                self._horizon_selected_preset = None
+
+    def _resolve_preset_state(self, name: str, spec_payload: dict, target_time):
+        spec = TargetSpec(
+            kind=spec_payload.get("kind", "auto"),
+            query=spec_payload.get("query", ""),
+            source=spec_payload.get("source"),
+            identifier=spec_payload.get("identifier"),
+        )
+        target = self._preset_target_cache.get(name)
+        if target is None:
+            target = self.resolver.resolve(spec, self.observer_cfg)
+            self._preset_target_cache[name] = target
+        try:
+            state = target.state_at(target_time, self._observer_context)
+        except TargetResolutionError:
+            target = self.resolver.resolve(spec, self.observer_cfg)
+            self._preset_target_cache[name] = target
+            state = target.state_at(target_time, self._observer_context)
+        return spec, target, state
+
+    def list_presets_with_state(self) -> list[dict]:
+        target_time = self.resolver.ts.now()
+        results = []
+        for preset in self.list_presets():
+            name = preset["name"]
+            entry = {"name": name, "spec": preset["spec"], "state": None, "error": None}
+            try:
+                _, _, state = self._resolve_preset_state(name, preset["spec"], target_time)
+                entry["state"] = state.as_dict()
+            except Exception as exc:
+                entry["error"] = str(exc)
+            results.append(entry)
+        return results
+
+    def _select_horizon_target(self, target_time):
+        for preset in self.list_presets():
+            name = preset["name"]
+            try:
+                spec, target, state = self._resolve_preset_state(name, preset["spec"], target_time)
+            except Exception:
+                continue
+            if state.is_visible:
+                return name, spec, target, state
+        return None
 
     def set_torque_enabled(self, enabled: bool):
         if self._pointer is None:
@@ -763,6 +955,8 @@ class PointerTrackingService:
         if self._pointer is None:
             raise RuntimeError("Servo output is disabled (--disable-servo).")
         with self._lock:
+            self._horizon_mode_enabled = False
+            self._horizon_selected_preset = None
             self._active_spec = None
             self._active_target = None
         with self._pointer_lock:
@@ -790,12 +984,44 @@ class PointerTrackingService:
     def _run_loop(self):
         while not self._stop_event.wait(self.update_seconds):
             with self._lock:
+                horizon_mode = self._horizon_mode_enabled
                 active_spec = self._active_spec
                 active_target = self._active_target
+
+            target_time = self.resolver.ts.now()
+
+            if horizon_mode:
+                try:
+                    selected = self._select_horizon_target(target_time)
+                except Exception as exc:
+                    with self._lock:
+                        self._last_error = str(exc)
+                    continue
+                if selected is None:
+                    with self._lock:
+                        self._horizon_selected_preset = None
+                        self._active_spec = None
+                        self._active_target = None
+                        self._last_state = None
+                        self._last_error = "No saved presets are currently above the horizon."
+                    continue
+                name, spec, target, state = selected
+                command = None
+                if self._pointer is not None:
+                    with self._pointer_lock:
+                        command = self._pointer.point(state.az_deg, state.alt_deg)
+                with self._lock:
+                    self._horizon_selected_preset = name
+                    self._active_spec = spec
+                    self._active_target = target
+                    self._last_state = state
+                    self._last_command = command
+                    self._last_error = None
+                continue
+
             if active_spec is None or active_target is None:
                 continue
 
-            target_time = self.resolver.ts.now()
             try:
                 try:
                     state = active_target.state_at(target_time, self._observer_context)
@@ -894,6 +1120,10 @@ def serve_web_app(
                 self._send_json({"presets": service.list_presets()})
                 return
 
+            if parsed.path == "/api/presets/status":
+                self._send_json({"presets": service.list_presets_with_state()})
+                return
+
             if parsed.path == "/api/servo/status":
                 try:
                     self._send_json(service.read_servo_status())
@@ -925,6 +1155,18 @@ def serve_web_app(
                 if parsed.path.startswith("/api/presets/") and parsed.path.endswith("/activate"):
                     name = parsed.path[len("/api/presets/"):-len("/activate")].strip("/")
                     service.activate_preset(name)
+                    self._send_json({"ok": True})
+                    return
+
+                if parsed.path == "/api/presets/reorder":
+                    payload = self._read_json()
+                    service.reorder_presets(payload["names"])
+                    self._send_json({"ok": True})
+                    return
+
+                if parsed.path == "/api/horizon-mode":
+                    payload = self._read_json()
+                    service.set_horizon_mode(bool(payload["enabled"]))
                     self._send_json({"ok": True})
                     return
 

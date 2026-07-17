@@ -28,12 +28,14 @@ from skyfield.api import (
 
 
 CELESTRAK_URL = "https://celestrak.org/NORAD/elements/gp.php"
+SATCAT_URL = "https://celestrak.org/satcat/records.php"
 HORIZONS_URL = "https://ssd.jpl.nasa.gov/api/horizons.api"
 HORIZONS_LOOKUP_URL = "https://ssd.jpl.nasa.gov/api/horizons_lookup.api"
 DEFAULT_CACHE_DIR = pathlib.Path.home() / ".cache" / "pointer"
 TLE_CACHE_TTL_SECONDS = 6 * 3600
 LOOKUP_CACHE_TTL_SECONDS = 24 * 3600
 SPACETRACK_CACHE_TTL_SECONDS = 3600  # Space-Track asks for at most hourly TLE polling
+SATCAT_CACHE_TTL_SECONDS = 30 * 24 * 3600  # launch date is permanent once catalogued
 DEFAULT_SPACETRACK_CREDENTIALS_PATH = pathlib.Path("spacetrack_credentials.json")
 SPACECRAFT_WINDOW_HOURS = 12
 SPACECRAFT_STEP_MINUTES = 5
@@ -293,6 +295,7 @@ class TargetMatch:
     identifier: str | None = None
     source: str | None = None
     description: str | None = None
+    launch_date: str | None = None
 
     def to_spec(self) -> TargetSpec:
         return TargetSpec(
@@ -727,6 +730,30 @@ class TargetResolver:
 
         return matches[:limit]
 
+    def _fetch_launch_dates(self, *, catnr: str | None = None, name: str | None = None) -> dict[str, str]:
+        """Best-effort map of NORAD catalog number (as string) -> launch date.
+
+        Celestrak's SATCAT is a separate catalog from the GP/TLE feed (and
+        covers objects regardless of which source - Celestrak or Space-Track
+        - supplied their orbital elements). Any failure here just means
+        launch date isn't shown; it never blocks a search result.
+        """
+        if catnr is not None:
+            params = {"CATNR": catnr, "FORMAT": "json"}
+            cache_key = f"catnr-{catnr}"
+        else:
+            params = {"NAME": name, "FORMAT": "json"}
+            cache_key = f"name-{_format_cache_key(name)}"
+        try:
+            rows = self._cached_json_request(
+                "satcat", cache_key, SATCAT_URL, params=params, ttl_seconds=SATCAT_CACHE_TTL_SECONDS
+            )
+        except Exception:
+            return {}
+        if not isinstance(rows, list):
+            return {}
+        return {str(row["NORAD_CAT_ID"]): row["LAUNCH_DATE"] for row in rows if row.get("LAUNCH_DATE")}
+
     def _search_satellites(self, query: str, *, limit: int) -> list[TargetMatch]:
         if query.strip().isdigit():
             catnr = query.strip()
@@ -737,6 +764,7 @@ class TargetResolver:
                 # or an unassigned number) - report zero matches instead of
                 # a search result that can never actually be tracked.
                 return []
+            launch_date = self._fetch_launch_dates(catnr=catnr).get(catnr)
             return [
                 TargetMatch(
                     kind="satellite",
@@ -744,6 +772,7 @@ class TargetResolver:
                     display_name=triplet["name"],
                     identifier=catnr,
                     source="celestrak",
+                    launch_date=launch_date,
                 )
             ]
 
@@ -760,9 +789,17 @@ class TargetResolver:
             triplets = self._fetch_spacetrack_gp(object_name=st_op.like(f"%{query.strip()}%"), limit=limit)
             source = "spacetrack"
 
+        launch_dates = self._fetch_launch_dates(name=query.strip())
         matches = []
         for triplet in triplets[:limit]:
             catnr = _decode_alpha5_catnr(triplet["line1"][2:7])
+            # Pre-warm the per-catalog-number TLE cache with the data we
+            # already have in hand, so resolving this exact object right
+            # after (e.g. a live-position preview, or tapping Track)
+            # doesn't re-fetch what this bulk search just returned.
+            self.cache.save_json(
+                "tle", f"catnr-{catnr}", {"text": f"{triplet['name']}\n{triplet['line1']}\n{triplet['line2']}\n"}
+            )
             matches.append(
                 TargetMatch(
                     kind="satellite",
@@ -770,6 +807,7 @@ class TargetResolver:
                     display_name=triplet["name"],
                     identifier=catnr,
                     source=source,
+                    launch_date=launch_dates.get(catnr),
                 )
             )
         return matches
