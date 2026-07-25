@@ -139,9 +139,10 @@ class DisplayServiceTest(unittest.TestCase):
         status = {"state": {"display_name": "A", "distance": 1.0, "distance_unit": "km"}}
         service = self._service(panel, status)
         service._tick()
-        status["state"]["display_name"] = "B"
+        # Same target, distance ticking over: the cheap case partials exist for.
+        status["state"]["distance"] = 2.0
         service._tick()
-        status["state"]["display_name"] = "C"
+        status["state"]["distance"] = 3.0
         service._tick()
 
         self.assertEqual(
@@ -154,10 +155,28 @@ class DisplayServiceTest(unittest.TestCase):
         status = {"state": {"display_name": "A", "distance": 1.0, "distance_unit": "km"}}
         service = self._service(panel, status)
         for index in range(5):
-            status["state"]["display_name"] = f"target {index}"
+            status["state"]["distance"] = float(index + 1)
             service._tick()
         self.assertEqual(["full", "partial", "partial", "full", "partial"],
                          [kind for kind, _ in panel.calls])
+
+    def test_retargeting_uses_a_full_refresh(self):
+        panel = RecordingPanel()
+        status = {"state": {"display_name": "A", "distance": 1.0, "distance_unit": "km"}}
+        service = self._service(panel, status)
+        service._tick()
+        status["state"]["distance"] = 2.0
+        service._tick()
+
+        # The name block changes wholesale, so this must not be a partial.
+        status["state"]["display_name"] = "B"
+        service._tick()
+        self.assertEqual(["full", "partial", "full"], [kind for kind, _ in panel.calls])
+
+        # ...and the partial counter restarts from the new full frame.
+        status["state"]["distance"] = 3.0
+        service._tick()
+        self.assertEqual("partial", panel.calls[-1][0])
 
     def test_unchanged_content_does_not_refresh(self):
         panel = RecordingPanel()

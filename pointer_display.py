@@ -671,8 +671,11 @@ class DisplayService:
 
     def _push(self, content: FrameContent) -> None:
         buffer = image_to_buffer(render_frame(content), rotate=self.rotate)
+        # Retargeting replaces the whole name block, which is where partial
+        # refreshes ghost worst, so spend a full refresh on it. This also
+        # covers the first frame, when there is nothing to diff against.
         full = (
-            self._last_rendered is None
+            self._is_new_target(content)
             or self._partials_since_full >= self.full_refresh_every
         )
         if full:
