@@ -1344,6 +1344,19 @@ def _detect_lan_ip() -> str | None:
         sock.close()
 
 
+def web_url(host: str, port: int) -> str:
+    """The address to type into a phone to reach this server.
+
+    Resolved on every call rather than cached, so the panel follows the board
+    onto a new address if DHCP moves it.
+    """
+    if host in ("", "0.0.0.0", "::"):
+        address = _detect_lan_ip() or "localhost"
+    else:
+        address = host
+    return f"http://{address}:{port}"
+
+
 def serve_web_app(
     *,
     resolver: TargetResolver,
@@ -1373,7 +1386,11 @@ def serve_web_app(
     if display_config and display_config.get("enabled"):
         # A missing or miswired panel must not stop the pointer serving.
         try:
-            display = DisplayService(service.status, config=display_config)
+            display = DisplayService(
+                service.status,
+                config=display_config,
+                footer_provider=lambda: web_url(host, port),
+            )
             display.start()
             print("e-Paper display attached.")
         except Exception as exc:

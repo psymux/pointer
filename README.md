@@ -119,6 +119,16 @@ It works in plain tracking mode too:
 python3 main.py --target Mars --target-kind solar-system --display
 ```
 
+Under `--serve` the panel also prints the web UI's address along the bottom, so
+you can find the pointer again after DHCP hands it a new IP. The address is
+re-checked on every refresh, and the panel redraws itself if it changes. With
+`--host` set to a specific address that address is shown as given; otherwise it
+is resolved from whichever interface holds the default route.
+
+The web UI has a matching "e-Paper Display" section reporting whether the panel
+is attached and what it currently shows. It reports the panel's own view, which
+can lag the tracker while an update waits out the refresh limit below.
+
 Check the wiring without running the pointer:
 
 ```
@@ -171,9 +181,19 @@ Reboot, and the same command should report `PH5`–`PH8` claimed by `spi1`.
 
 e-Paper degrades with every refresh, and a tracked target's distance changes
 constantly, so updates are rate-limited to one per 30 s (`min_refresh_seconds`)
-rather than chasing every tick. Every 12th refresh is a full one
-(`full_refresh_every`) to clear the ghosting partial refreshes leave behind. Set
-`rotate` to 180 if the panel reads upside down in your mounting.
+rather than chasing every tick.
+
+Switching target is the exception: it redraws immediately rather than leaving
+the panel naming the old target for up to half a minute. Those redraws also use
+a full refresh (~3.3 s, against ~0.6 s for a partial) because replacing the
+whole name block is where partial-refresh ghosting shows worst. Otherwise every
+12th refresh is a full one (`full_refresh_every`) to clear accumulated
+ghosting.
+
+Because retargeting bypasses the rate limit, driving target changes rapidly —
+scripting a survey, say — would refresh the panel much harder than the limit
+otherwise allows. Set `rotate` to 180 if the panel reads upside down in your
+mounting.
 
 ## Web control access
 

@@ -34,7 +34,7 @@ import math
 import re
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -57,6 +57,10 @@ DEFAULT_SPI_SPEED_HZ = 1_000_000
 
 FONT_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 FONT_REGULAR = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+
+# Small enough to stay out of the way, large enough to read an IP off the
+# panel from arm's length.
+FOOTER_SIZE = 11
 
 AU_KM = 149_597_870.7
 LIGHT_YEAR_KM = 9.460_730_472_580_8e12
@@ -443,6 +447,9 @@ class FrameContent:
     target_name: str | None = None
     distance_text: str | None = None
     note: str | None = None
+    # Where to reach the web UI. Part of the change key so the panel redraws
+    # by itself if DHCP moves the board to a new address.
+    footer: str | None = None
 
 
 def _truncate(draw, text, font, max_width):
@@ -506,8 +513,17 @@ def render_frame(content: FrameContent) -> Image.Image:
 
     draw.line((margin, rule_y, FRAME_WIDTH - margin, rule_y), fill=0, width=2)
 
+    footer = (content.footer or "").strip()
+    footer_font = None
+    footer_line = ""
+    footer_height = 0
+    if footer:
+        footer_font = ImageFont.truetype(FONT_REGULAR, FOOTER_SIZE)
+        footer_line = _truncate(draw, footer, footer_font, inner)
+        footer_height = FOOTER_SIZE + 3
+
     below_top = rule_y + 6
-    below_height = FRAME_HEIGHT - below_top - margin
+    below_height = FRAME_HEIGHT - below_top - margin - footer_height
 
     if content.distance_text:
         font, lines = _fit_block(
@@ -535,6 +551,14 @@ def render_frame(content: FrameContent) -> Image.Image:
     for line in lines:
         draw.text((margin, y), line, font=font, fill=0)
         y += font.size + 2
+
+    if footer_font is not None:
+        draw.text(
+            (margin, FRAME_HEIGHT - margin - FOOTER_SIZE),
+            footer_line,
+            font=footer_font,
+            fill=0,
+        )
 
     return image
 
@@ -569,11 +593,19 @@ class DisplayService:
     pointer down with it.
     """
 
-    def __init__(self, status_provider, *, config: dict | None = None, panel=None):
+    def __init__(
+        self,
+        status_provider,
+        *,
+        config: dict | None = None,
+        panel=None,
+        footer_provider=None,
+    ):
         settings = default_display_config()
         settings.update(config or {})
 
         self._status_provider = status_provider
+        self._footer_provider = footer_provider
         self._panel = panel
         self._owns_panel = panel is None
         self._settings = settings
@@ -635,6 +667,13 @@ class DisplayService:
         except Exception:
             LOGGER.exception("Failed to read pointer status for the display")
             return
+
+        if self._footer_provider is not None:
+            try:
+                content = replace(content, footer=self._footer_provider())
+            except Exception:
+                # A footer is a nicety; losing it must not cost us the frame.
+                LOGGER.debug("Failed to resolve the display footer", exc_info=True)
 
         with self._state_lock:
             if content != self._last_rendered:

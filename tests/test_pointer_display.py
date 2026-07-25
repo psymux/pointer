@@ -123,6 +123,32 @@ class RenderTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             image_to_buffer(image, rotate=90)
 
+    def test_footer_is_drawn_without_changing_the_geometry(self):
+        plain = render_frame(FrameContent("ISS (ZARYA)", "428 km"))
+        footed = render_frame(
+            FrameContent("ISS (ZARYA)", "428 km", footer="http://192.168.1.50:8765")
+        )
+        self.assertEqual(plain.size, footed.size)
+        self.assertEqual(FRAME_BYTES, len(image_to_buffer(footed)))
+        self.assertNotEqual(plain.tobytes(), footed.tobytes())
+
+    def test_footer_occupies_the_bottom_strip(self):
+        content = FrameContent("ISS (ZARYA)", "428 km", footer="http://192.168.1.50:8765")
+        footed = render_frame(content)
+        plain = render_frame(FrameContent("ISS (ZARYA)", "428 km"))
+        strip = (0, FRAME_HEIGHT - 14, FRAME_WIDTH, FRAME_HEIGHT)
+        inked = footed.crop(strip).tobytes()
+        # Ink appears at the bottom, and only because of the footer. In mode
+        # "1" an all-white row packs to 0xff bytes.
+        self.assertNotEqual(plain.crop(strip).tobytes(), inked)
+        self.assertNotEqual(b"\xff" * len(inked), inked)
+
+    def test_a_long_url_is_truncated_rather_than_overflowing(self):
+        content = FrameContent(
+            "ISS (ZARYA)", "428 km", footer="http://a-very-long-hostname.local:8765/x/y/z"
+        )
+        self.assertEqual(FRAME_BYTES, len(image_to_buffer(render_frame(content))))
+
 
 class DisplayServiceTest(unittest.TestCase):
     def _service(self, panel, status, **overrides):
@@ -279,6 +305,61 @@ class DisplayServiceTest(unittest.TestCase):
         self.assertFalse(service._failed)
 
 
+class FooterTest(unittest.TestCase):
+    def _service(self, panel, status, footer_provider, **overrides):
+        config = {"poll_seconds": 0.01, "min_refresh_seconds": 0.0}
+        config.update(overrides)
+        return DisplayService(
+            lambda: status, config=config, panel=panel, footer_provider=footer_provider
+        )
+
+    def test_footer_reaches_the_rendered_frame(self):
+        status = {"state": {"display_name": "A", "distance": 1.0, "distance_unit": "km"}}
+        service = self._service(RecordingPanel(), status, lambda: "http://10.0.0.5:8765")
+        service._tick()
+        self.assertEqual("http://10.0.0.5:8765", service._last_rendered.footer)
+
+    def test_a_changed_address_redraws_the_panel(self):
+        panel = RecordingPanel()
+        status = {"state": {"display_name": "A", "distance": 1.0, "distance_unit": "km"}}
+        url = ["http://10.0.0.5:8765"]
+        service = self._service(panel, status, lambda: url[0])
+        service._tick()
+        self.assertEqual(1, len(panel.calls))
+
+        # The whole point: DHCP moves the board and the panel follows.
+        url[0] = "http://10.0.0.9:8765"
+        service._tick()
+        self.assertEqual(2, len(panel.calls))
+        self.assertEqual("http://10.0.0.9:8765", service._last_rendered.footer)
+
+    def test_an_address_change_is_not_treated_as_retargeting(self):
+        panel = RecordingPanel()
+        status = {"state": {"display_name": "A", "distance": 1.0, "distance_unit": "km"}}
+        url = ["http://10.0.0.5:8765"]
+        service = self._service(panel, status, lambda: url[0], min_refresh_seconds=3600.0)
+        service._tick()
+
+        # Same target, so the redraw waits its turn rather than jumping the
+        # throttle and spending a full refresh.
+        url[0] = "http://10.0.0.9:8765"
+        service._tick()
+        self.assertEqual(1, len(panel.calls))
+        self.assertIsNotNone(service._pending)
+
+    def test_a_broken_footer_provider_still_draws_the_frame(self):
+        def explode():
+            raise OSError("no route to host")
+
+        panel = RecordingPanel()
+        status = {"state": {"display_name": "A", "distance": 1.0, "distance_unit": "km"}}
+        service = self._service(panel, status, explode)
+        service._tick()
+        self.assertEqual(1, len(panel.calls))
+        self.assertEqual("A", service._last_rendered.target_name)
+        self.assertIsNone(service._last_rendered.footer)
+
+
 class DisplayStatusTest(unittest.TestCase):
     def _service(self, panel, status, **overrides):
         config = {"poll_seconds": 0.01, "min_refresh_seconds": 0.0}
@@ -328,6 +409,34 @@ class DisplayStatusTest(unittest.TestCase):
         self.assertTrue(report["failed"])
         self.assertFalse(report["attached"])
         self.assertTrue(report["error"])
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class WebUrlTest(unittest.TestCase):
+    def test_wildcard_binds_resolve_to_a_reachable_address(self):
+        from unittest import mock
+
+        import pointer_web
+
+        with mock.patch.object(pointer_web, "_detect_lan_ip", return_value="10.0.0.5"):
+            self.assertEqual("http://10.0.0.5:8765", pointer_web.web_url("0.0.0.0", 8765))
+            self.assertEqual("http://10.0.0.5:8765", pointer_web.web_url("", 8765))
+
+    def test_an_explicit_host_is_used_as_given(self):
+        import pointer_web
+
+        self.assertEqual("http://127.0.0.1:9000", pointer_web.web_url("127.0.0.1", 9000))
+
+    def test_falls_back_when_the_address_cannot_be_detected(self):
+        from unittest import mock
+
+        import pointer_web
+
+        with mock.patch.object(pointer_web, "_detect_lan_ip", return_value=None):
+            self.assertEqual("http://localhost:8765", pointer_web.web_url("0.0.0.0", 8765))
 
 
 if __name__ == "__main__":
