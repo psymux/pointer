@@ -23,6 +23,11 @@ from pointer_targets import (
     TargetResolver,
     TargetSpec,
 )
+from pointer_display import (
+    DisplayService,
+    default_display_config,
+    selftest as display_selftest,
+)
 from pointer_web import serve_web_app
 
 
@@ -194,6 +199,7 @@ def default_pointer_config():
             "base_reference_az_deg": 0.0,
             "alt_reference_alt_deg": 0.0,
         },
+        "display": default_display_config(),
     }
 
 
@@ -664,6 +670,24 @@ def main():
         help="Path to Space-Track.org credentials JSON (used as a fallback when Celestrak has no data).",
     )
     parser.add_argument("--serve", action="store_true", help="Start the local web control interface.")
+    parser.add_argument(
+        "--display",
+        dest="display",
+        action="store_true",
+        default=None,
+        help="Mirror the tracked target and its distance on the e-Paper panel.",
+    )
+    parser.add_argument(
+        "--no-display",
+        dest="display",
+        action="store_false",
+        help="Leave the e-Paper panel alone even if the config enables it.",
+    )
+    parser.add_argument(
+        "--display-selftest",
+        action="store_true",
+        help="Check the e-Paper wiring, draw a test frame, and exit.",
+    )
     parser.add_argument("--host", default="0.0.0.0", help="Bind address for --serve.")
     parser.add_argument("--port", type=int, default=8765, help="Port for --serve.")
     parser.add_argument("--preset-store", default=None, help="JSON file for saved web presets.")
@@ -706,10 +730,21 @@ def main():
     apply_cli_overrides(config, args)
     observer_cfg = config["observer"]
     servo_cfg = config["servo"]
+    display_cfg = config.setdefault("display", default_display_config())
+    if args.display is not None:
+        display_cfg["enabled"] = args.display
 
     if args.show_config:
         print(json.dumps(config, indent=2, sort_keys=True))
         return 0
+
+    if args.display_selftest:
+        try:
+            display_selftest(display_cfg)
+            return 0
+        except Exception as exc:
+            print(f"e-Paper self-test failed: {exc}", file=sys.stderr)
+            return 1
 
     if args.search_query:
         try:
@@ -737,6 +772,7 @@ def main():
                 port=args.port,
                 update_seconds=args.update_seconds,
                 preset_store=preset_store,
+                display_config=display_cfg,
             )
             return 0
         except Exception as exc:
@@ -890,6 +926,10 @@ def main():
     trail_len = max(5, int(args.trail_minutes * 60 / args.update_seconds))
     trail = collections.deque(maxlen=trail_len)
 
+    # Shaped like PointerTrackingService.status() so the display can consume
+    # either source unchanged.
+    latest_status = {"state": None, "error": None}
+
     def update(_frame):
         nonlocal target, artists
         t = resolver.ts.now()
@@ -898,6 +938,7 @@ def main():
         except TargetResolutionError:
             target = resolver.resolve(target_spec, observer_cfg)
             state = target.state_at(t, observer_context)
+        latest_status["state"] = state.as_dict()
 
         if state.plot_mode == "earth" and ax.get_xlabel() != "Longitude (deg)":
             ax.clear()
@@ -953,9 +994,20 @@ def main():
         cache_frame_data=False,
         blit=False,
     )
+    display = None
+    if display_cfg.get("enabled"):
+        try:
+            display = DisplayService(lambda: latest_status, config=display_cfg)
+            display.start()
+        except Exception as exc:
+            display = None
+            print(f"Could not start the e-Paper display: {exc}", file=sys.stderr)
+
     try:
         plt.show()
     finally:
+        if display is not None:
+            display.close()
         if pointer is not None:
             pointer.close()
     return 0

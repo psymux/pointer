@@ -104,4 +104,77 @@ The UI keeps two target lists, each showing whether every entry is currently abo
 
 Either list can be put into **horizon mode**, where the pointer automatically tracks the highest-priority entry that is currently above the horizon, re-selecting as objects rise and set. Reorder entries with ▲/▼ to set that priority. Only one list drives horizon mode at a time.
 
+## e-Paper display
+
+A Waveshare 2.13" mono e-Paper HAT can show the current target and its distance.
+Enable it with `--display` (or set `display.enabled` in `pointer_config.json`):
+
+```
+python3 main.py --serve --display
+```
+
+It works in plain tracking mode too:
+
+```
+python3 main.py --target Mars --target-kind solar-system --display
+```
+
+Check the wiring without running the pointer:
+
+```
+python3 main.py --display-selftest
+```
+
+Distances are scaled to suit the target — kilometres for satellites, AU for
+planets and spacecraft, light years for stars and deep-sky objects.
+
+### Wiring
+
+The HAT seats on the 40-pin header. Chip select is handled in hardware by
+spidev, so only three GPIOs are driven:
+
+| Header pin | Zero 2W port | Signal |
+| --- | --- | --- |
+| 11 | PH2 | RST |
+| 18 | PH4 | BUSY |
+| 22 | PI6 | DC |
+| 19 / 21 / 23 / 24 | PH7 / PH8 / PH6 / PH5 | MOSI / MISO / CLK / CS0 |
+
+Override any of these under `display.pins` if your wiring differs.
+
+### SPI pinmux
+
+Armbian's stock `spidev1_0` overlay enables the SPI1 controller but never muxes
+its pins, so the panel receives nothing. Confirm with:
+
+```
+sudo grep -E 'PH[5-8]' /sys/kernel/debug/pinctrl/300b000.pinctrl/pinmux-pins
+```
+
+If those pins report `UNCLAIMED`, install the overlay in `deploy/` which adds the
+missing `pinctrl-0`:
+
+```
+sudo mkdir -p /boot/overlay-user
+sudo cp deploy/spi1-cs0-pins.dtbo /boot/overlay-user/
+```
+
+Then in `/boot/armbianEnv.txt` drop `spidev1_0` from `overlays=` and add:
+
+```
+user_overlays=spi1-cs0-pins
+```
+
+Reboot, and the same command should report `PH5`–`PH8` claimed by `spi1`.
+
+### Panel wear
+
+e-Paper degrades with every refresh, and a tracked target's distance changes
+constantly, so updates are rate-limited to one per 30 s (`min_refresh_seconds`)
+rather than chasing every tick. Every 12th refresh is a full one
+(`full_refresh_every`) to clear the ghosting partial refreshes leave behind. Set
+`rotate` to 180 if the panel reads upside down in your mounting.
+
+## Web control access
+
 To restrict access to just the Pi itself, pass `--host 127.0.0.1`. There is no authentication, so anyone on your network can control the pointer while the server is running — fine for a home LAN, but avoid exposing the port to the public internet (e.g. via router port-forwarding) without adding your own access control.

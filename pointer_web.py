@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import pathlib
 import socket
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -11,6 +12,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
+from pointer_display import DisplayService
 from pointer_targets import (
     AmbiguousTargetError,
     TargetResolutionError,
@@ -1282,6 +1284,7 @@ def serve_web_app(
     port: int,
     update_seconds: float,
     preset_store: pathlib.Path,
+    display_config: dict | None = None,
 ):
     service = PointerTrackingService(
         resolver=resolver,
@@ -1293,6 +1296,17 @@ def serve_web_app(
         preset_store=preset_store,
     )
     service.start()
+
+    display = None
+    if display_config and display_config.get("enabled"):
+        # A missing or miswired panel must not stop the pointer serving.
+        try:
+            display = DisplayService(service.status, config=display_config)
+            display.start()
+            print("e-Paper display attached.")
+        except Exception as exc:
+            display = None
+            print(f"Could not start the e-Paper display: {exc}", file=sys.stderr)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
@@ -1445,4 +1459,6 @@ def serve_web_app(
         server.serve_forever()
     finally:
         server.server_close()
+        if display is not None:
+            display.close()
         service.close()

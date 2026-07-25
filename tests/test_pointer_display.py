@@ -1,0 +1,212 @@
+import unittest
+
+from pointer_display import (
+    FRAME_HEIGHT,
+    FRAME_WIDTH,
+    PANEL_HEIGHT,
+    PANEL_WIDTH,
+    DisplayService,
+    FrameContent,
+    content_from_status,
+    format_display_distance,
+    image_to_buffer,
+    parse_pin,
+    render_frame,
+)
+
+FRAME_BYTES = ((PANEL_WIDTH + 7) // 8) * PANEL_HEIGHT
+
+
+class RecordingPanel:
+    """Stands in for the e-Paper so the service can be tested off-hardware."""
+
+    def __init__(self):
+        self.calls = []
+
+    def display_base(self, buffer):
+        self.calls.append(("full", len(buffer)))
+
+    def display_partial(self, buffer):
+        self.calls.append(("partial", len(buffer)))
+
+    def sleep(self):
+        pass
+
+    def close(self):
+        pass
+
+
+class ParsePinTest(unittest.TestCase):
+    def test_banks_are_32_lines_apart(self):
+        self.assertEqual(("/dev/gpiochip1", 226), parse_pin("PH2"))
+        self.assertEqual(("/dev/gpiochip1", 262), parse_pin("PI6"))
+        self.assertEqual(("/dev/gpiochip1", 0), parse_pin("PA0"))
+
+    def test_pl_bank_lives_on_the_other_chip(self):
+        self.assertEqual(("/dev/gpiochip0", 3), parse_pin("PL3"))
+
+    def test_explicit_chip_and_offset(self):
+        self.assertEqual(("/dev/gpiochip1", 226), parse_pin("gpiochip1:226"))
+
+    def test_rejects_nonsense(self):
+        for value in ("", "H2", "PH99", "banana"):
+            with self.assertRaises(ValueError):
+                parse_pin(value)
+
+
+class FormatDistanceTest(unittest.TestCase):
+    def test_satellites_stay_in_kilometres(self):
+        self.assertEqual("428 km", format_display_distance(428.0, "km"))
+        self.assertEqual("384,400 km", format_display_distance(384400.0, "km"))
+
+    def test_planets_and_spacecraft_use_au(self):
+        self.assertEqual("0.524 AU", format_display_distance(0.524, "au"))
+        self.assertEqual("167.3 AU", format_display_distance(167.3, "au"))
+
+    def test_stars_fall_through_to_light_years(self):
+        # Sirius, roughly 8.6 ly out.
+        self.assertEqual("8.6 ly", format_display_distance(546000.0, "au"))
+
+    def test_missing_or_invalid_values_yield_none(self):
+        self.assertIsNone(format_display_distance(None, "km"))
+        self.assertIsNone(format_display_distance(1.0, None))
+        self.assertIsNone(format_display_distance(float("nan"), "km"))
+        self.assertIsNone(format_display_distance(-5.0, "km"))
+
+    def test_unknown_units_pass_through(self):
+        self.assertEqual("12 pc", format_display_distance(12, "pc"))
+
+
+class ContentFromStatusTest(unittest.TestCase):
+    def test_tracked_target(self):
+        content = content_from_status(
+            {"state": {"display_name": "Mars", "distance": 0.5, "distance_unit": "au"}}
+        )
+        self.assertEqual("Mars", content.target_name)
+        self.assertEqual("0.500 AU", content.distance_text)
+
+    def test_target_without_a_distance_gets_a_note(self):
+        content = content_from_status({"state": {"display_name": "Orion"}})
+        self.assertEqual("Orion", content.target_name)
+        self.assertIsNone(content.distance_text)
+        self.assertTrue(content.note)
+
+    def test_error_and_idle_states(self):
+        self.assertEqual("boom", content_from_status({"error": "boom"}).note)
+        self.assertIsNone(content_from_status({}).target_name)
+        self.assertTrue(content_from_status(None).note)
+
+
+class RenderTest(unittest.TestCase):
+    def test_frame_is_landscape_and_one_bit(self):
+        image = render_frame(FrameContent("ISS (ZARYA)", "428 km"))
+        self.assertEqual((FRAME_WIDTH, FRAME_HEIGHT), image.size)
+        self.assertEqual("1", image.mode)
+
+    def test_buffer_matches_the_panel_geometry(self):
+        image = render_frame(FrameContent("ISS (ZARYA)", "428 km"))
+        self.assertEqual(FRAME_BYTES, len(image_to_buffer(image)))
+        self.assertEqual(FRAME_BYTES, len(image_to_buffer(image, rotate=180)))
+
+    def test_long_names_still_fit(self):
+        image = render_frame(FrameContent("LEMUR-2-NEUROSPICY", "512 km"))
+        self.assertEqual(FRAME_BYTES, len(image_to_buffer(image)))
+
+    def test_rejects_wrong_sized_images(self):
+        from PIL import Image
+
+        with self.assertRaises(ValueError):
+            image_to_buffer(Image.new("1", (100, 100), 1))
+
+    def test_rejects_unsupported_rotation(self):
+        image = render_frame(FrameContent("X", "1 km"))
+        with self.assertRaises(ValueError):
+            image_to_buffer(image, rotate=90)
+
+
+class DisplayServiceTest(unittest.TestCase):
+    def _service(self, panel, status, **overrides):
+        config = {
+            "poll_seconds": 0.01,
+            "min_refresh_seconds": 0.0,
+            "full_refresh_every": 2,
+        }
+        config.update(overrides)
+        return DisplayService(lambda: status, config=config, panel=panel)
+
+    def test_first_refresh_is_full_then_partials(self):
+        panel = RecordingPanel()
+        status = {"state": {"display_name": "A", "distance": 1.0, "distance_unit": "km"}}
+        service = self._service(panel, status)
+        service._tick()
+        status["state"]["display_name"] = "B"
+        service._tick()
+        status["state"]["display_name"] = "C"
+        service._tick()
+
+        self.assertEqual(
+            [("full", FRAME_BYTES), ("partial", FRAME_BYTES), ("partial", FRAME_BYTES)],
+            panel.calls,
+        )
+
+    def test_full_refresh_recurs_to_clear_ghosting(self):
+        panel = RecordingPanel()
+        status = {"state": {"display_name": "A", "distance": 1.0, "distance_unit": "km"}}
+        service = self._service(panel, status)
+        for index in range(5):
+            status["state"]["display_name"] = f"target {index}"
+            service._tick()
+        self.assertEqual(["full", "partial", "partial", "full", "partial"],
+                         [kind for kind, _ in panel.calls])
+
+    def test_unchanged_content_does_not_refresh(self):
+        panel = RecordingPanel()
+        status = {"state": {"display_name": "A", "distance": 1.0, "distance_unit": "km"}}
+        service = self._service(panel, status)
+        service._tick()
+        service._tick()
+        service._tick()
+        self.assertEqual(1, len(panel.calls))
+
+    def test_throttle_defers_rather_than_drops_a_change(self):
+        panel = RecordingPanel()
+        status = {"state": {"display_name": "A", "distance": 1.0, "distance_unit": "km"}}
+        service = self._service(panel, status, min_refresh_seconds=3600.0)
+        service._tick()
+        self.assertEqual(1, len(panel.calls))
+
+        # A static target changes once; the update must survive the throttle
+        # window rather than being discarded.
+        status["state"]["display_name"] = "B"
+        service._tick()
+        self.assertEqual(1, len(panel.calls))
+        self.assertIsNotNone(service._pending)
+
+        service.min_refresh_seconds = 0.0
+        service._tick()
+        self.assertEqual(2, len(panel.calls))
+
+    def test_a_broken_panel_does_not_keep_retrying(self):
+        class BrokenPanel(RecordingPanel):
+            def display_base(self, buffer):
+                raise RuntimeError("no panel")
+
+        panel = BrokenPanel()
+        status = {"state": {"display_name": "A", "distance": 1.0, "distance_unit": "km"}}
+        service = self._service(panel, status)
+        service._tick()
+        status["state"]["display_name"] = "B"
+        service._tick()
+        self.assertTrue(service._failed)
+
+    def test_status_errors_are_swallowed(self):
+        def explode():
+            raise RuntimeError("status unavailable")
+
+        service = DisplayService(explode, config={"poll_seconds": 0.01}, panel=RecordingPanel())
+        service._tick()  # must not raise
+        self.assertFalse(service._failed)
+
+
+if __name__ == "__main__":
+    unittest.main()

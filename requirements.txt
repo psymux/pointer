@@ -1,3 +1,7 @@
+# The e-Paper display also needs the system packages python3-spidev and
+# python3-libgpiod (apt), which the venv picks up via a .pth file pointing at
+# /usr/lib/python3/dist-packages. They are not pip-installable here because the
+# board has no C compiler. Everything else in the project runs without them.
 matplotlib
 numpy
 requests
