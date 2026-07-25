@@ -175,9 +175,9 @@ class DisplayServiceTest(unittest.TestCase):
         service._tick()
         self.assertEqual(1, len(panel.calls))
 
-        # A static target changes once; the update must survive the throttle
-        # window rather than being discarded.
-        status["state"]["display_name"] = "B"
+        # The distance moves while the target stays put; the update must
+        # survive the throttle window rather than being discarded.
+        status["state"]["distance"] = 2.0
         service._tick()
         self.assertEqual(1, len(panel.calls))
         self.assertIsNotNone(service._pending)
@@ -185,6 +185,58 @@ class DisplayServiceTest(unittest.TestCase):
         service.min_refresh_seconds = 0.0
         service._tick()
         self.assertEqual(2, len(panel.calls))
+
+    def test_a_new_target_refreshes_through_the_throttle(self):
+        panel = RecordingPanel()
+        status = {"state": {"display_name": "A", "distance": 1.0, "distance_unit": "km"}}
+        service = self._service(panel, status, min_refresh_seconds=3600.0)
+        service._tick()
+        self.assertEqual(1, len(panel.calls))
+
+        # Retargeting must not wait out the throttle.
+        status["state"]["display_name"] = "B"
+        service._tick()
+        self.assertEqual(2, len(panel.calls))
+        self.assertIsNone(service._pending)
+
+        # ...but the distance alone still does.
+        status["state"]["distance"] = 2.0
+        service._tick()
+        self.assertEqual(2, len(panel.calls))
+
+    def test_losing_the_target_also_refreshes_immediately(self):
+        panel = RecordingPanel()
+        status = {"state": {"display_name": "A", "distance": 1.0, "distance_unit": "km"}}
+        service = self._service(panel, status, min_refresh_seconds=3600.0)
+        service._tick()
+
+        status["state"] = None
+        status["error"] = "target below the horizon"
+        service._tick()
+        self.assertEqual(2, len(panel.calls))
+
+    def test_a_deferred_frame_is_not_recorded_as_the_wrong_target(self):
+        panel = RecordingPanel()
+        status = {"state": {"display_name": "A", "distance": 1.0, "distance_unit": "km"}}
+        service = self._service(panel, status, min_refresh_seconds=3600.0)
+        service._tick()
+
+        # A distance change is deferred, then the distance reverts before the
+        # throttle expires. Whatever finally reaches the panel is what
+        # _last_rendered must record, or the next change is compared against a
+        # frame that was never drawn and gets dropped.
+        status["state"]["distance"] = 2.0
+        service._tick()
+        status["state"]["distance"] = 1.0
+        service.min_refresh_seconds = 0.0
+        service._tick()
+
+        self.assertEqual(service._pending, None)
+        self.assertEqual("2.00 km", service._last_rendered.distance_text)
+
+        status["state"]["distance"] = 3.0
+        service._tick()
+        self.assertEqual("3.00 km", service._last_rendered.distance_text)
 
     def test_a_broken_panel_does_not_keep_retrying(self):
         class BrokenPanel(RecordingPanel):

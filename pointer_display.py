@@ -84,6 +84,7 @@ def default_display_config() -> dict:
         "poll_seconds": 2.0,
         # e-Paper wears out with refreshes, and a tracked target's distance
         # changes every tick, so rate-limit rather than chase every change.
+        # Switching target bypasses this and redraws immediately.
         "min_refresh_seconds": 30.0,
         # Partial refreshes leave ghosting; periodically do a full one.
         "full_refresh_every": 12,
@@ -638,22 +639,35 @@ class DisplayService:
             return
 
         now = time.monotonic()
+        # Retargeting is the one update worth spending a refresh on straight
+        # away: the panel would otherwise name the old target for up to
+        # min_refresh_seconds, which reads as the pointer having ignored you.
+        # A distance ticking over is not news and still waits its turn.
         if (
-            self._last_refresh is not None
+            not self._is_new_target(self._pending)
+            and self._last_refresh is not None
             and now - self._last_refresh < self.min_refresh_seconds
         ):
             return
 
+        pushed = self._pending
         try:
-            self._push(self._pending)
+            self._push(pushed)
         except Exception:
             # One bad refresh is worth retrying; a persistent fault is not.
             LOGGER.exception("e-Paper refresh failed; disabling the display")
             self._failed = True
             return
         self._pending = None
-        self._last_rendered = content
+        # Record what actually reached the panel, which is not always the
+        # newest status: a change can be pending while the status reverts.
+        self._last_rendered = pushed
         self._last_refresh = now
+
+    def _is_new_target(self, content: FrameContent) -> bool:
+        if self._last_rendered is None:
+            return True
+        return content.target_name != self._last_rendered.target_name
 
     def _push(self, content: FrameContent) -> None:
         buffer = image_to_buffer(render_frame(content), rotate=self.rotate)
