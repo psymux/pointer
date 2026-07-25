@@ -588,6 +588,9 @@ class DisplayService:
         self._last_refresh: float | None = None
         self._partials_since_full = 0
         self._failed = False
+        # Guards the fields above so status() cannot observe a half-applied
+        # update. Never held across a panel refresh, which takes seconds.
+        self._state_lock = threading.Lock()
 
         self._stop = threading.Event()
         self._thread = threading.Thread(
@@ -633,10 +636,11 @@ class DisplayService:
             LOGGER.exception("Failed to read pointer status for the display")
             return
 
-        if content != self._last_rendered:
-            self._pending = content
-        if self._pending is None:
-            return
+        with self._state_lock:
+            if content != self._last_rendered:
+                self._pending = content
+            if self._pending is None:
+                return
 
         now = time.monotonic()
         # Retargeting is the one update worth spending a refresh on straight
@@ -656,18 +660,47 @@ class DisplayService:
         except Exception:
             # One bad refresh is worth retrying; a persistent fault is not.
             LOGGER.exception("e-Paper refresh failed; disabling the display")
-            self._failed = True
+            with self._state_lock:
+                self._failed = True
             return
-        self._pending = None
-        # Record what actually reached the panel, which is not always the
-        # newest status: a change can be pending while the status reverts.
-        self._last_rendered = pushed
-        self._last_refresh = now
+        with self._state_lock:
+            self._pending = None
+            # Record what actually reached the panel, which is not always the
+            # newest status: a change can be pending while the status reverts.
+            self._last_rendered = pushed
+            self._last_refresh = now
 
     def _is_new_target(self, content: FrameContent) -> bool:
         if self._last_rendered is None:
             return True
         return content.target_name != self._last_rendered.target_name
+
+    def status(self) -> dict:
+        """What the panel is actually showing, for the web UI.
+
+        Reports the panel's own view rather than the tracker's: the two differ
+        while an update waits out the refresh throttle, and that gap is exactly
+        what someone looking at this is trying to explain.
+        """
+        with self._state_lock:
+            rendered = self._last_rendered
+            last_refresh = self._last_refresh
+            pending = self._pending is not None
+            failed = self._failed
+
+        age = None if last_refresh is None else time.monotonic() - last_refresh
+        return {
+            "enabled": True,
+            "attached": self._panel is not None and not failed,
+            "failed": failed,
+            "error": "Panel stopped responding; refreshes disabled." if failed else None,
+            "target_name": rendered.target_name if rendered else None,
+            "distance_text": rendered.distance_text if rendered else None,
+            "note": rendered.note if rendered else None,
+            "seconds_since_refresh": age,
+            "update_pending": pending,
+            "min_refresh_seconds": self.min_refresh_seconds,
+        }
 
     def _push(self, content: FrameContent) -> None:
         buffer = image_to_buffer(render_frame(content), rotate=self.rotate)

@@ -168,6 +168,11 @@ HTML_PAGE = """<!doctype html>
       <div id="status" class="status-empty">Loading…</div>
     </section>
 
+    <section id="display-section" style="display: none;">
+      <h2>e-Paper Display</h2>
+      <div id="display-status"></div>
+    </section>
+
     <section>
       <h2>Search Results</h2>
       <ul id="results"><li class="muted">No search yet.</li></ul>
@@ -378,6 +383,71 @@ HTML_PAGE = """<!doctype html>
       }
     }
 
+    function formatAge(seconds) {
+      if (seconds == null) return 'never';
+      if (seconds < 60) return `${Math.round(seconds)}s ago`;
+      if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
+      return `${Math.floor(seconds / 3600)}h ago`;
+    }
+
+    function renderDisplay(display) {
+      const section = document.getElementById('display-section');
+      // Nothing to say when the panel was never switched on.
+      if (!display || !display.enabled) {
+        section.style.display = 'none';
+        return;
+      }
+      section.style.display = '';
+
+      const el = document.getElementById('display-status');
+      el.innerHTML = '';
+
+      const head = document.createElement('div');
+      head.className = 'status-head';
+      const name = document.createElement('div');
+      name.className = 'status-name';
+      // The panel can lag the tracker, so say what it shows, not what is tracked.
+      name.textContent = display.target_name || display.note || 'Nothing drawn yet';
+      head.appendChild(name);
+      const badge = document.createElement('span');
+      badge.className = `badge ${display.attached ? 'up' : 'down'}`;
+      badge.textContent = display.attached ? 'Attached' : 'Offline';
+      head.appendChild(badge);
+      el.appendChild(head);
+
+      if (display.attached) {
+        const grid = document.createElement('div');
+        grid.className = 'status-grid';
+        const stats = [['Last refresh', formatAge(display.seconds_since_refresh)]];
+        if (display.distance_text) stats.push(['Showing', display.distance_text]);
+        if (display.min_refresh_seconds != null) {
+          stats.push(['Refresh limit', `${Math.round(display.min_refresh_seconds)}s`]);
+        }
+        for (const [label, value] of stats) {
+          const stat = document.createElement('div');
+          stat.className = 'stat';
+          stat.innerHTML = `<div class="label">${label}</div><div class="value">${value}</div>`;
+          grid.appendChild(stat);
+        }
+        el.appendChild(grid);
+      }
+
+      if (display.update_pending) {
+        const note = document.createElement('div');
+        note.className = 'muted';
+        note.style.marginTop = '10px';
+        note.textContent = 'An update is waiting out the refresh limit — retargeting redraws immediately.';
+        el.appendChild(note);
+      }
+
+      if (display.error) {
+        const err = document.createElement('div');
+        err.className = 'error-banner';
+        err.textContent = display.error;
+        el.appendChild(err);
+      }
+    }
+
     async function refreshStatus() {
       try {
         const payload = await request('/api/status');
@@ -385,6 +455,7 @@ HTML_PAGE = """<!doctype html>
         horizonModeList = payload.horizon_mode_list;
         updateHorizonModeButtons();
         renderStatus(payload);
+        renderDisplay(payload.display);
       } catch (error) {
         const el = document.getElementById('status');
         el.className = 'status-empty';
@@ -1298,6 +1369,7 @@ def serve_web_app(
     service.start()
 
     display = None
+    display_error = None
     if display_config and display_config.get("enabled"):
         # A missing or miswired panel must not stop the pointer serving.
         try:
@@ -1306,7 +1378,29 @@ def serve_web_app(
             print("e-Paper display attached.")
         except Exception as exc:
             display = None
+            display_error = str(exc)
             print(f"Could not start the e-Paper display: {exc}", file=sys.stderr)
+
+    def display_status() -> dict:
+        """Reported alongside the tracking status, deliberately not inside it.
+
+        DisplayService renders whatever service.status() returns, so folding
+        this in there would feed the panel's own state back onto the panel.
+        """
+        if display is not None:
+            return display.status()
+        return {
+            "enabled": bool(display_config and display_config.get("enabled")),
+            "attached": False,
+            "failed": display_error is not None,
+            "error": display_error,
+            "target_name": None,
+            "distance_text": None,
+            "note": None,
+            "seconds_since_refresh": None,
+            "update_pending": False,
+            "min_refresh_seconds": None,
+        }
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
@@ -1337,7 +1431,9 @@ def serve_web_app(
                 return
 
             if parsed.path == "/api/status":
-                self._send_json(service.status())
+                payload = service.status()
+                payload["display"] = display_status()
+                self._send_json(payload)
                 return
 
             if parsed.path == "/api/search":

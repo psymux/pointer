@@ -279,5 +279,56 @@ class DisplayServiceTest(unittest.TestCase):
         self.assertFalse(service._failed)
 
 
+class DisplayStatusTest(unittest.TestCase):
+    def _service(self, panel, status, **overrides):
+        config = {"poll_seconds": 0.01, "min_refresh_seconds": 0.0}
+        config.update(overrides)
+        return DisplayService(lambda: status, config=config, panel=panel)
+
+    def test_reports_nothing_drawn_before_the_first_refresh(self):
+        status = {"state": {"display_name": "A", "distance": 1.0, "distance_unit": "km"}}
+        report = self._service(RecordingPanel(), status).status()
+        self.assertTrue(report["enabled"])
+        self.assertTrue(report["attached"])
+        self.assertIsNone(report["target_name"])
+        self.assertIsNone(report["seconds_since_refresh"])
+
+    def test_reports_what_reached_the_panel(self):
+        status = {"state": {"display_name": "Mars", "distance": 0.5, "distance_unit": "au"}}
+        service = self._service(RecordingPanel(), status)
+        service._tick()
+        report = service.status()
+        self.assertEqual("Mars", report["target_name"])
+        self.assertEqual("0.500 AU", report["distance_text"])
+        self.assertFalse(report["update_pending"])
+        self.assertIsNotNone(report["seconds_since_refresh"])
+
+    def test_reports_the_panel_lagging_the_tracker(self):
+        status = {"state": {"display_name": "Mars", "distance": 0.5, "distance_unit": "au"}}
+        service = self._service(RecordingPanel(), status, min_refresh_seconds=3600.0)
+        service._tick()
+
+        # The tracker has moved on but the throttle holds the panel back; the
+        # report must describe the panel, not the tracker.
+        status["state"]["distance"] = 0.9
+        service._tick()
+        report = service.status()
+        self.assertEqual("0.500 AU", report["distance_text"])
+        self.assertTrue(report["update_pending"])
+
+    def test_reports_a_dead_panel(self):
+        class BrokenPanel(RecordingPanel):
+            def display_base(self, buffer):
+                raise RuntimeError("no panel")
+
+        status = {"state": {"display_name": "A", "distance": 1.0, "distance_unit": "km"}}
+        service = self._service(BrokenPanel(), status)
+        service._tick()
+        report = service.status()
+        self.assertTrue(report["failed"])
+        self.assertFalse(report["attached"])
+        self.assertTrue(report["error"])
+
+
 if __name__ == "__main__":
     unittest.main()
