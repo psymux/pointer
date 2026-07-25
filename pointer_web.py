@@ -5,10 +5,11 @@ import pathlib
 import socket
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from pointer_targets import (
     AmbiguousTargetError,
@@ -173,14 +174,29 @@ HTML_PAGE = """<!doctype html>
     <section>
       <h2>Saved Presets</h2>
       <div class="row">
-        <input id="preset-name" placeholder="Preset name">
-        <button class="secondary" onclick="savePreset()">Save current target</button>
+        <input id="presets-name" placeholder="Preset name">
+        <button class="secondary" onclick="saveCurrentItem('presets')">Save current target</button>
       </div>
       <div class="row" style="margin-top: 10px;">
-        <button id="horizon-mode-btn" class="secondary" onclick="toggleHorizonMode()">Horizon mode: …</button>
+        <button id="presets-horizon-btn" class="secondary" onclick="toggleHorizonMode('presets')">Horizon mode: …</button>
       </div>
-      <div id="horizon-mode-note" class="muted" style="display: none; margin-top: 6px;"></div>
-      <ul id="presets" style="margin-top: 10px;"><li class="muted">Loading presets…</li></ul>
+      <div id="presets-horizon-note" class="muted" style="display: none; margin-top: 6px;"></div>
+      <ul id="presets-list" style="margin-top: 10px;"><li class="muted">Loading…</li></ul>
+    </section>
+
+    <section>
+      <h2>Electron Payloads</h2>
+      <div class="muted">Rocket Lab Electron payloads (rocket bodies excluded).</div>
+      <div class="row" style="margin-top: 10px;">
+        <input id="electron-name" placeholder="Item name">
+        <button class="secondary" onclick="saveCurrentItem('electron')">Save current target</button>
+        <button class="secondary" onclick="resetList('electron')">Reset to default</button>
+      </div>
+      <div class="row" style="margin-top: 10px;">
+        <button id="electron-horizon-btn" class="secondary" onclick="toggleHorizonMode('electron')">Horizon mode: …</button>
+      </div>
+      <div id="electron-horizon-note" class="muted" style="display: none; margin-top: 6px;"></div>
+      <ul id="electron-list" style="margin-top: 10px;"><li class="muted">Loading…</li></ul>
     </section>
 
     <section>
@@ -213,7 +229,8 @@ HTML_PAGE = """<!doctype html>
   </main>
   <script>
     let activeSpec = null;
-    let horizonModeEnabled = false;
+    let horizonModeList = null;
+    const MANAGED_LISTS = ['presets', 'electron'];
 
     function specKey(spec) {
       if (!spec) return '';
@@ -292,8 +309,8 @@ HTML_PAGE = """<!doctype html>
       const el = document.getElementById('status');
       if (!payload.active_target) {
         el.className = 'status-empty';
-        el.textContent = payload.horizon_mode
-          ? (payload.error || 'Horizon mode is on, waiting for a preset to rise above the horizon.')
+        el.textContent = payload.horizon_mode_list
+          ? (payload.error || `Horizon mode ("${payload.horizon_mode_list}") is on, waiting for an item to rise above the horizon.`)
           : 'No target selected. Search above and tap Track.';
         return;
       }
@@ -343,11 +360,11 @@ HTML_PAGE = """<!doctype html>
         el.appendChild(note);
       }
 
-      if (payload.horizon_mode) {
+      if (payload.horizon_mode_list) {
         const note = document.createElement('div');
         note.className = 'muted';
         note.style.marginTop = '10px';
-        note.textContent = 'Selected automatically (horizon mode) — highest-priority saved preset currently above the horizon.';
+        note.textContent = `Selected automatically (horizon mode: ${payload.horizon_mode_list}) — highest-priority item currently above the horizon.`;
         el.appendChild(note);
       }
 
@@ -363,8 +380,8 @@ HTML_PAGE = """<!doctype html>
       try {
         const payload = await request('/api/status');
         activeSpec = payload.active_target;
-        horizonModeEnabled = payload.horizon_mode;
-        setHorizonModeButtonLabel(horizonModeEnabled);
+        horizonModeList = payload.horizon_mode_list;
+        updateHorizonModeButtons();
         renderStatus(payload);
       } catch (error) {
         const el = document.getElementById('status');
@@ -373,48 +390,48 @@ HTML_PAGE = """<!doctype html>
       }
     }
 
-    async function reorderPreset(names, from, to) {
+    async function reorderItem(listId, names, from, to) {
       const reordered = names.slice();
       [reordered[from], reordered[to]] = [reordered[to], reordered[from]];
       try {
-        await request('/api/presets/reorder', {
+        await request(`/api/lists/${encodeURIComponent(listId)}/reorder`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ names: reordered })
         });
         clearActionError();
-        await refreshPresets();
+        await refreshList(listId);
       } catch (error) {
-        showActionError(`Couldn't reorder presets: ${error.message}`);
+        showActionError(`Couldn't reorder: ${error.message}`);
       }
     }
 
-    async function refreshPresets() {
+    async function refreshList(listId) {
       try {
-        const payload = await request('/api/presets/status');
-        const list = document.getElementById('presets');
+        const payload = await request(`/api/lists/${encodeURIComponent(listId)}/status`);
+        const list = document.getElementById(`${listId}-list`);
         list.innerHTML = '';
-        if (!payload.presets.length) {
-          list.innerHTML = '<li class="muted">No presets saved.</li>';
+        if (!payload.items.length) {
+          list.innerHTML = '<li class="muted">No items.</li>';
           return;
         }
-        const names = payload.presets.map((preset) => preset.name);
-        payload.presets.forEach((preset, index) => {
+        const names = payload.items.map((item) => item.name);
+        payload.items.forEach((item, index) => {
           const li = document.createElement('li');
-          if (specKey(preset.spec) === specKey(activeSpec)) li.classList.add('active');
-          li.innerHTML = `<strong>${preset.name}</strong><div class="muted">${preset.spec.kind}: ${preset.spec.query}</div>`;
+          if (specKey(item.spec) === specKey(activeSpec)) li.classList.add('active');
+          li.innerHTML = `<strong>${item.name}</strong><div class="muted">${item.spec.kind}: ${item.spec.query}</div>`;
 
-          if (preset.state) {
+          if (item.state) {
             const badge = document.createElement('span');
-            badge.className = `badge ${preset.state.is_visible ? 'up' : 'down'}`;
-            badge.textContent = preset.state.is_visible
-              ? `Above horizon — ${formatAzDeg(preset.state.az_deg)}, ${formatAltDeg(preset.state.alt_deg)}`
-              : `Below horizon — ${formatAltDeg(preset.state.alt_deg)}`;
+            badge.className = `badge ${item.state.is_visible ? 'up' : 'down'}`;
+            badge.textContent = item.state.is_visible
+              ? `Above horizon — ${formatAzDeg(item.state.az_deg)}, ${formatAltDeg(item.state.alt_deg)}`
+              : `Below horizon — ${formatAltDeg(item.state.alt_deg)}`;
             li.appendChild(badge);
-          } else if (preset.error) {
+          } else if (item.error) {
             const err = document.createElement('div');
             err.className = 'muted';
-            err.textContent = preset.error;
+            err.textContent = item.error;
             li.appendChild(err);
           }
 
@@ -425,26 +442,26 @@ HTML_PAGE = """<!doctype html>
           up.className = 'secondary';
           up.textContent = '▲';
           up.disabled = index === 0;
-          up.onclick = () => reorderPreset(names, index, index - 1);
+          up.onclick = () => reorderItem(listId, names, index, index - 1);
           row.appendChild(up);
 
           const down = document.createElement('button');
           down.className = 'secondary';
           down.textContent = '▼';
           down.disabled = index === names.length - 1;
-          down.onclick = () => reorderPreset(names, index, index + 1);
+          down.onclick = () => reorderItem(listId, names, index, index + 1);
           row.appendChild(down);
 
           const activate = document.createElement('button');
           activate.textContent = 'Activate';
           activate.onclick = async () => {
             try {
-              await request(`/api/presets/${encodeURIComponent(preset.name)}/activate`, { method: 'POST' });
+              await request(`/api/lists/${encodeURIComponent(listId)}/${encodeURIComponent(item.name)}/activate`, { method: 'POST' });
               clearActionError();
               await refreshStatus();
-              await refreshPresets();
+              await refreshList(listId);
             } catch (error) {
-              showActionError(`Couldn't activate preset '${preset.name}': ${error.message}`);
+              showActionError(`Couldn't activate '${item.name}': ${error.message}`);
             }
           };
           row.appendChild(activate);
@@ -454,11 +471,11 @@ HTML_PAGE = """<!doctype html>
           remove.textContent = 'Delete';
           remove.onclick = async () => {
             try {
-              await request(`/api/presets/${encodeURIComponent(preset.name)}`, { method: 'DELETE' });
+              await request(`/api/lists/${encodeURIComponent(listId)}/${encodeURIComponent(item.name)}`, { method: 'DELETE' });
               clearActionError();
-              await refreshPresets();
+              await refreshList(listId);
             } catch (error) {
-              showActionError(`Couldn't delete preset '${preset.name}': ${error.message}`);
+              showActionError(`Couldn't delete '${item.name}': ${error.message}`);
             }
           };
           row.appendChild(remove);
@@ -466,32 +483,47 @@ HTML_PAGE = """<!doctype html>
           list.appendChild(li);
         });
       } catch (error) {
-        document.getElementById('presets').innerHTML = `<li class="muted">${error.message}</li>`;
+        document.getElementById(`${listId}-list`).innerHTML = `<li class="muted">${error.message}</li>`;
       }
     }
 
-    function setHorizonModeButtonLabel(enabled) {
-      const btn = document.getElementById('horizon-mode-btn');
-      btn.textContent = enabled ? 'Horizon mode: ON (tap to disable)' : 'Horizon mode: OFF (tap to enable)';
-      btn.className = enabled ? 'danger' : 'secondary';
-      const note = document.getElementById('horizon-mode-note');
-      note.style.display = enabled ? '' : 'none';
-      note.textContent = 'Points at the highest-priority saved preset (top of the list) that is currently above the horizon.';
+    async function resetList(listId) {
+      if (!confirm(`Reset "${listId}" back to its default list? This replaces everything currently in it.`)) return;
+      try {
+        await request(`/api/lists/${encodeURIComponent(listId)}/reset`, { method: 'POST' });
+        clearActionError();
+        await refreshList(listId);
+      } catch (error) {
+        showActionError(`Couldn't reset list: ${error.message}`);
+      }
     }
 
-    async function toggleHorizonMode() {
-      const enabling = !horizonModeEnabled;
+    function updateHorizonModeButtons() {
+      for (const listId of MANAGED_LISTS) {
+        const btn = document.getElementById(`${listId}-horizon-btn`);
+        if (!btn) continue;
+        const active = horizonModeList === listId;
+        btn.textContent = active ? 'Horizon mode: ON (tap to disable)' : 'Horizon mode: OFF (tap to enable)';
+        btn.className = active ? 'danger' : 'secondary';
+        const note = document.getElementById(`${listId}-horizon-note`);
+        note.style.display = active ? '' : 'none';
+        note.textContent = 'Points at the highest-priority item (top of the list) that is currently above the horizon.';
+      }
+    }
+
+    async function toggleHorizonMode(listId) {
+      const newList = horizonModeList === listId ? null : listId;
       try {
         await request('/api/horizon-mode', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ enabled: enabling })
+          body: JSON.stringify({ list: newList })
         });
-        horizonModeEnabled = enabling;
-        setHorizonModeButtonLabel(enabling);
+        horizonModeList = newList;
+        updateHorizonModeButtons();
         clearActionError();
         await refreshStatus();
-        await refreshPresets();
+        await Promise.all(MANAGED_LISTS.map(refreshList));
       } catch (error) {
         showActionError(`Couldn't toggle horizon mode: ${error.message}`);
       }
@@ -525,7 +557,7 @@ HTML_PAGE = """<!doctype html>
             });
             clearActionError();
             await refreshStatus();
-            await refreshPresets();
+            await Promise.all(MANAGED_LISTS.map(refreshList));
           } catch (error) {
             showActionError(`Couldn't track ${result.display_name}: ${error.message}`);
           }
@@ -533,20 +565,21 @@ HTML_PAGE = """<!doctype html>
       }
     }
 
-    async function savePreset() {
-      const name = document.getElementById('preset-name').value.trim();
+    async function saveCurrentItem(listId) {
+      const input = document.getElementById(`${listId}-name`);
+      const name = input.value.trim();
       if (!name) return;
       try {
-        await request('/api/presets', {
+        await request(`/api/lists/${encodeURIComponent(listId)}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ name })
         });
         clearActionError();
-        document.getElementById('preset-name').value = '';
-        await refreshPresets();
+        input.value = '';
+        await refreshList(listId);
       } catch (error) {
-        showActionError(`Couldn't save preset: ${error.message}`);
+        showActionError(`Couldn't save: ${error.message}`);
       }
     }
 
@@ -628,7 +661,7 @@ HTML_PAGE = """<!doctype html>
       sendManualPoint();
       sliderActive = false;
       refreshStatus();
-      refreshPresets();
+      MANAGED_LISTS.forEach(refreshList);
     }
 
     for (const [slider, valueEl, formatter] of [[azSlider, 'az-value', formatAzDeg], [altSlider, 'alt-value', formatAltDeg]]) {
@@ -747,16 +780,161 @@ HTML_PAGE = """<!doctype html>
     });
 
     refreshStatus();
-    refreshPresets();
+    refreshList('presets');
+    refreshList('electron');
     refreshServoStatus();
     refreshSpacetrackStatus();
     setInterval(refreshStatus, 1500);
     setInterval(refreshServoStatus, 3000);
-    setInterval(refreshPresets, 5000);
+    setInterval(() => refreshList('presets'), 5000);
+    setInterval(() => refreshList('electron'), 20000);
   </script>
 </body>
 </html>
 """
+
+
+DEFAULT_LISTS: dict[str, list[dict]] = {
+    # All currently-orbiting Rocket Lab Electron payloads (rocket bodies
+    # excluded), verified against Celestrak SATCAT (LAUNCH_SITE=RLLB for
+    # Mahia, NZ, plus the three confirmed orbital Electron batches from
+    # Wallops/LC-2: 2023-01-24 HawkEye 360 Cluster 6, 2024-03-21 NROL-123,
+    # 2025-12-18 STP-S30. Snapshot as of 2026-07-25.
+    #
+    # The classified NRO payloads (USA 294/301/302/303/334/335/352) are kept
+    # even though no public elements exist for them, so the list stays a true
+    # record of what Electron has put up; they show a "no TLE" note in the UI.
+    "electron": [
+        {"name": 'GLOBAL-4', "spec": {"kind": "satellite", "query": 'GLOBAL-4', "identifier": '44499', "source": "celestrak"}},
+        {"name": 'PALISADE', "spec": {"kind": "satellite", "query": 'PALISADE', "identifier": '44634', "source": "celestrak"}},
+        {"name": 'USA 294', "spec": {"kind": "satellite", "query": 'USA 294', "identifier": '45110', "source": "celestrak"}},
+        {"name": 'USA 301', "spec": {"kind": "satellite", "query": 'USA 301', "identifier": '45723', "source": "celestrak"}},
+        {"name": 'USA 302', "spec": {"kind": "satellite", "query": 'USA 302', "identifier": '45724', "source": "celestrak"}},
+        {"name": 'USA 303', "spec": {"kind": "satellite", "query": 'USA 303', "identifier": '45725', "source": "celestrak"}},
+        {"name": 'ANDESITE', "spec": {"kind": "satellite", "query": 'ANDESITE', "identifier": '45726', "source": "celestrak"}},
+        {"name": 'M2 PATHFINDER', "spec": {"kind": "satellite", "query": 'M2 PATHFINDER', "identifier": '45727', "source": "celestrak"}},
+        {"name": 'DRAGRACER 2 (AUGURY)', "spec": {"kind": "satellite", "query": 'DRAGRACER 2 (AUGURY)', "identifier": '46955', "source": "celestrak"}},
+        {"name": 'GMS-T', "spec": {"kind": "satellite", "query": 'GMS-T', "identifier": '47346', "source": "celestrak"}},
+        {"name": 'GLOBAL-9', "spec": {"kind": "satellite", "query": 'GLOBAL-9', "identifier": '47971', "source": "celestrak"}},
+        {"name": 'MONOLITH', "spec": {"kind": "satellite", "query": 'MONOLITH', "identifier": '49052', "source": "celestrak"}},
+        {"name": 'GLOBAL-14', "spec": {"kind": "satellite", "query": 'GLOBAL-14', "identifier": '49469', "source": "celestrak"}},
+        {"name": 'GLOBAL-17', "spec": {"kind": "satellite", "query": 'GLOBAL-17', "identifier": '49949', "source": "celestrak"}},
+        {"name": 'GLOBAL-16', "spec": {"kind": "satellite", "query": 'GLOBAL-16', "identifier": '49950', "source": "celestrak"}},
+        {"name": 'GLOBAL-18', "spec": {"kind": "satellite", "query": 'GLOBAL-18', "identifier": '52196', "source": "celestrak"}},
+        {"name": 'BRO-6', "spec": {"kind": "satellite", "query": 'BRO-6', "identifier": '52422', "source": "celestrak"}},
+        {"name": 'CAPSTONE', "spec": {"kind": "satellite", "query": 'CAPSTONE', "identifier": '52914', "source": "celestrak"}},
+        {"name": 'USA 334', "spec": {"kind": "satellite", "query": 'USA 334', "identifier": '53102', "source": "celestrak"}},
+        {"name": 'USA 335', "spec": {"kind": "satellite", "query": 'USA 335', "identifier": '53352', "source": "celestrak"}},
+        {"name": 'STRIX-1', "spec": {"kind": "satellite", "query": 'STRIX-1', "identifier": '53815', "source": "celestrak"}},
+        {"name": 'OTB-3-GAZELLE', "spec": {"kind": "satellite", "query": 'OTB-3-GAZELLE', "identifier": '54023', "source": "celestrak"}},
+        {"name": 'MATS', "spec": {"kind": "satellite", "query": 'MATS', "identifier": '54227', "source": "celestrak"}},
+        {"name": 'HAWK-6B', "spec": {"kind": "satellite", "query": 'HAWK-6B', "identifier": '55324', "source": "celestrak"}},
+        {"name": 'HAWK-6C', "spec": {"kind": "satellite", "query": 'HAWK-6C', "identifier": '55326', "source": "celestrak"}},
+        {"name": 'HAWK-6A', "spec": {"kind": "satellite", "query": 'HAWK-6A', "identifier": '55327', "source": "celestrak"}},
+        {"name": 'GLOBAL-19', "spec": {"kind": "satellite", "query": 'GLOBAL-19', "identifier": '55982', "source": "celestrak"}},
+        {"name": 'GLOBAL-5', "spec": {"kind": "satellite", "query": 'GLOBAL-5', "identifier": '55983', "source": "celestrak"}},
+        {"name": 'STARLING 4', "spec": {"kind": "satellite", "query": 'STARLING 4', "identifier": '57386', "source": "celestrak"}},
+        {"name": 'STARLING 2', "spec": {"kind": "satellite", "query": 'STARLING 2', "identifier": '57387', "source": "celestrak"}},
+        {"name": 'STARLING 1', "spec": {"kind": "satellite", "query": 'STARLING 1', "identifier": '57388', "source": "celestrak"}},
+        {"name": 'STARLING 3', "spec": {"kind": "satellite", "query": 'STARLING 3', "identifier": '57389', "source": "celestrak"}},
+        {"name": 'LEMUR-2-DEVERILL-M-T', "spec": {"kind": "satellite", "query": 'LEMUR-2-DEVERILL-M-T', "identifier": '57391', "source": "celestrak"}},
+        {"name": 'LEO 3', "spec": {"kind": "satellite", "query": 'LEO 3', "identifier": '57392', "source": "celestrak"}},
+        {"name": 'CAPELLA-11 (ACADIA-1)', "spec": {"kind": "satellite", "query": 'CAPELLA-11 (ACADIA-1)', "identifier": '57693', "source": "celestrak"}},
+        {"name": 'QPS-SAR-5 (TSUKUYOMI-I)', "spec": {"kind": "satellite", "query": 'QPS-SAR-5 (TSUKUYOMI-I)', "identifier": '58578', "source": "celestrak"}},
+        {"name": 'LEMUR-2-NIMBUS2000', "spec": {"kind": "satellite", "query": 'LEMUR-2-NIMBUS2000', "identifier": '58899', "source": "celestrak"}},
+        {"name": 'LEMUR-2-VALHALLA', "spec": {"kind": "satellite", "query": 'LEMUR-2-VALHALLA', "identifier": '58900', "source": "celestrak"}},
+        {"name": 'LEMUR-2-CAEL', "spec": {"kind": "satellite", "query": 'LEMUR-2-CAEL', "identifier": '58903', "source": "celestrak"}},
+        {"name": 'ADRAS-J', "spec": {"kind": "satellite", "query": 'ADRAS-J', "identifier": '58992', "source": "celestrak"}},
+        {"name": 'STRIX-3', "spec": {"kind": "satellite", "query": 'STRIX-3', "identifier": '59224', "source": "celestrak"}},
+        {"name": 'USA 352', "spec": {"kind": "satellite", "query": 'USA 352', "identifier": '59288', "source": "celestrak"}},
+        {"name": 'MOLA', "spec": {"kind": "satellite", "query": 'MOLA', "identifier": '59289', "source": "celestrak"}},
+        {"name": 'AEROCUBE 16A', "spec": {"kind": "satellite", "query": 'AEROCUBE 16A', "identifier": '59290', "source": "celestrak"}},
+        {"name": 'AEROCUBE 16B', "spec": {"kind": "satellite", "query": 'AEROCUBE 16B', "identifier": '59291', "source": "celestrak"}},
+        {"name": 'NEONSAT-1', "spec": {"kind": "satellite", "query": 'NEONSAT-1', "identifier": '59587', "source": "celestrak"}},
+        {"name": 'ACS3', "spec": {"kind": "satellite", "query": 'ACS3', "identifier": '59588', "source": "celestrak"}},
+        {"name": 'PREFIRE-2', "spec": {"kind": "satellite", "query": 'PREFIRE-2', "identifier": '59881', "source": "celestrak"}},
+        {"name": 'PREFIRE-1', "spec": {"kind": "satellite", "query": 'PREFIRE-1', "identifier": '59965', "source": "celestrak"}},
+        {"name": 'KINEIS-1B', "spec": {"kind": "satellite", "query": 'KINEIS-1B', "identifier": '60079', "source": "celestrak"}},
+        {"name": 'KINEIS-1C', "spec": {"kind": "satellite", "query": 'KINEIS-1C', "identifier": '60081', "source": "celestrak"}},
+        {"name": 'KINEIS-1D', "spec": {"kind": "satellite", "query": 'KINEIS-1D', "identifier": '60082', "source": "celestrak"}},
+        {"name": 'KINEIS-1E', "spec": {"kind": "satellite", "query": 'KINEIS-1E', "identifier": '60083', "source": "celestrak"}},
+        {"name": 'KINEIS-1A', "spec": {"kind": "satellite", "query": 'KINEIS-1A', "identifier": '60084', "source": "celestrak"}},
+        {"name": 'STRIX-4', "spec": {"kind": "satellite", "query": 'STRIX-4', "identifier": '60352', "source": "celestrak"}},
+        {"name": 'CAPELLA-13 (ACADIA-3)', "spec": {"kind": "satellite", "query": 'CAPELLA-13 (ACADIA-3)', "identifier": '60419', "source": "celestrak"}},
+        {"name": 'KINEIS-3C', "spec": {"kind": "satellite", "query": 'KINEIS-3C', "identifier": '61220', "source": "celestrak"}},
+        {"name": 'KINEIS-3D', "spec": {"kind": "satellite", "query": 'KINEIS-3D', "identifier": '61221', "source": "celestrak"}},
+        {"name": 'KINEIS-3E', "spec": {"kind": "satellite", "query": 'KINEIS-3E', "identifier": '61222', "source": "celestrak"}},
+        {"name": 'KINEIS-3A', "spec": {"kind": "satellite", "query": 'KINEIS-3A', "identifier": '61223', "source": "celestrak"}},
+        {"name": 'KINEIS-3B', "spec": {"kind": "satellite", "query": 'KINEIS-3B', "identifier": '61224', "source": "celestrak"}},
+        {"name": 'KINEIS-5C', "spec": {"kind": "satellite", "query": 'KINEIS-5C', "identifier": '62081', "source": "celestrak"}},
+        {"name": 'KINEIS-5D', "spec": {"kind": "satellite", "query": 'KINEIS-5D', "identifier": '62082', "source": "celestrak"}},
+        {"name": 'KINEIS-5E', "spec": {"kind": "satellite", "query": 'KINEIS-5E', "identifier": '62083', "source": "celestrak"}},
+        {"name": 'KINEIS-5A', "spec": {"kind": "satellite", "query": 'KINEIS-5A', "identifier": '62084', "source": "celestrak"}},
+        {"name": 'KINEIS-5B', "spec": {"kind": "satellite", "query": 'KINEIS-5B', "identifier": '62085', "source": "celestrak"}},
+        {"name": 'STRIX-2', "spec": {"kind": "satellite", "query": 'STRIX-2', "identifier": '62406', "source": "celestrak"}},
+        {"name": 'KINEIS-2C', "spec": {"kind": "satellite", "query": 'KINEIS-2C', "identifier": '62929', "source": "celestrak"}},
+        {"name": 'KINEIS-2D', "spec": {"kind": "satellite", "query": 'KINEIS-2D', "identifier": '62930', "source": "celestrak"}},
+        {"name": 'KINEIS-2E', "spec": {"kind": "satellite", "query": 'KINEIS-2E', "identifier": '62931', "source": "celestrak"}},
+        {"name": 'KINEIS-2A', "spec": {"kind": "satellite", "query": 'KINEIS-2A', "identifier": '62932', "source": "celestrak"}},
+        {"name": 'KINEIS-2B', "spec": {"kind": "satellite", "query": 'KINEIS-2B', "identifier": '62934', "source": "celestrak"}},
+        {"name": 'GLOBAL-31', "spec": {"kind": "satellite", "query": 'GLOBAL-31', "identifier": '63027', "source": "celestrak"}},
+        {"name": 'QPS-SAR-9 (SUSANOO-I)', "spec": {"kind": "satellite", "query": 'QPS-SAR-9 (SUSANOO-I)', "identifier": '63205', "source": "celestrak"}},
+        {"name": 'KINEIS-4E', "spec": {"kind": "satellite", "query": 'KINEIS-4E', "identifier": '63300', "source": "celestrak"}},
+        {"name": 'KINEIS-4C', "spec": {"kind": "satellite", "query": 'KINEIS-4C', "identifier": '63301', "source": "celestrak"}},
+        {"name": 'KINEIS-4D', "spec": {"kind": "satellite", "query": 'KINEIS-4D', "identifier": '63302', "source": "celestrak"}},
+        {"name": 'KINEIS-4A', "spec": {"kind": "satellite", "query": 'KINEIS-4A', "identifier": '63303', "source": "celestrak"}},
+        {"name": 'KINEIS-4B', "spec": {"kind": "satellite", "query": 'KINEIS-4B', "identifier": '63304', "source": "celestrak"}},
+        {"name": 'LEMUR-2-UNTITLED-SC', "spec": {"kind": "satellite", "query": 'LEMUR-2-UNTITLED-SC', "identifier": '63351', "source": "celestrak"}},
+        {"name": 'LEMUR-2-ESPERANZA', "spec": {"kind": "satellite", "query": 'LEMUR-2-ESPERANZA', "identifier": '63352', "source": "celestrak"}},
+        {"name": 'LEMUR-2-KREMPEL-BRO2', "spec": {"kind": "satellite", "query": 'LEMUR-2-KREMPEL-BRO2', "identifier": '63353', "source": "celestrak"}},
+        {"name": 'LEMUR-2-THERMORAPTOR', "spec": {"kind": "satellite", "query": 'LEMUR-2-THERMORAPTOR', "identifier": '63354', "source": "celestrak"}},
+        {"name": 'LEMUR-2-NEUROSPICY', "spec": {"kind": "satellite", "query": 'LEMUR-2-NEUROSPICY', "identifier": '63355', "source": "celestrak"}},
+        {"name": 'LEMUR-2-TILLINFINITY', "spec": {"kind": "satellite", "query": 'LEMUR-2-TILLINFINITY', "identifier": '63356', "source": "celestrak"}},
+        {"name": 'LEMUR-2-KREMPEL-BRO1', "spec": {"kind": "satellite", "query": 'LEMUR-2-KREMPEL-BRO1', "identifier": '63357', "source": "celestrak"}},
+        {"name": 'LEMUR-2-LANGER2SPACE', "spec": {"kind": "satellite", "query": 'LEMUR-2-LANGER2SPACE', "identifier": '63358', "source": "celestrak"}},
+        {"name": 'QPS-SAR-10 (WADATSUMI-I)', "spec": {"kind": "satellite", "query": 'QPS-SAR-10 (WADATSUMI-I)', "identifier": '64055', "source": "celestrak"}},
+        {"name": 'GLOBAL-32', "spec": {"kind": "satellite", "query": 'GLOBAL-32', "identifier": '64231', "source": "celestrak"}},
+        {"name": 'QPS-SAR-11 (YAMATSUMI-I)', "spec": {"kind": "satellite", "query": 'QPS-SAR-11 (YAMATSUMI-I)', "identifier": '64340', "source": "celestrak"}},
+        {"name": 'HAWK-12C', "spec": {"kind": "satellite", "query": 'HAWK-12C', "identifier": '64621', "source": "celestrak"}},
+        {"name": 'HAWK-12B', "spec": {"kind": "satellite", "query": 'HAWK-12B', "identifier": '64622', "source": "celestrak"}},
+        {"name": 'HAWK-12A', "spec": {"kind": "satellite", "query": 'HAWK-12A', "identifier": '64623', "source": "celestrak"}},
+        {"name": 'KESTREL-0A', "spec": {"kind": "satellite", "query": 'KESTREL-0A', "identifier": '64624', "source": "celestrak"}},
+        {"name": 'LYRA-4', "spec": {"kind": "satellite", "query": 'LYRA-4', "identifier": '64691', "source": "celestrak"}},
+        {"name": 'QPS-SAR-12 (KUSHINADA-I)', "spec": {"kind": "satellite", "query": 'QPS-SAR-12 (KUSHINADA-I)', "identifier": '65116', "source": "celestrak"}},
+        {"name": 'DRESDEN', "spec": {"kind": "satellite", "query": 'DRESDEN', "identifier": '65297', "source": "celestrak"}},
+        {"name": 'FOURIER', "spec": {"kind": "satellite", "query": 'FOURIER', "identifier": '65298', "source": "celestrak"}},
+        {"name": 'STARK', "spec": {"kind": "satellite", "query": 'STARK', "identifier": '65299', "source": "celestrak"}},
+        {"name": 'BASIL', "spec": {"kind": "satellite", "query": 'BASIL', "identifier": '65301', "source": "celestrak"}},
+        {"name": 'DOJO', "spec": {"kind": "satellite", "query": 'DOJO', "identifier": '65302', "source": "celestrak"}},
+        {"name": 'STRIX-5', "spec": {"kind": "satellite", "query": 'STRIX-5', "identifier": '65971', "source": "celestrak"}},
+        {"name": 'QPS-SAR-14 (YACHIHOKO-I)', "spec": {"kind": "satellite", "query": 'QPS-SAR-14 (YACHIHOKO-I)', "identifier": '66316', "source": "celestrak"}},
+        {"name": 'GLOBAL-33', "spec": {"kind": "satellite", "query": 'GLOBAL-33', "identifier": '66554', "source": "celestrak"}},
+        {"name": 'RAISE-4', "spec": {"kind": "satellite", "query": 'RAISE-4', "identifier": '67073', "source": "celestrak"}},
+        {"name": 'DISKSAT C', "spec": {"kind": "satellite", "query": 'DISKSAT C', "identifier": '67219', "source": "celestrak"}},
+        {"name": 'DISKSAT B', "spec": {"kind": "satellite", "query": 'DISKSAT B', "identifier": '67220', "source": "celestrak"}},
+        {"name": 'DISKSAT D', "spec": {"kind": "satellite", "query": 'DISKSAT D', "identifier": '67221', "source": "celestrak"}},
+        {"name": 'DISKSAT A', "spec": {"kind": "satellite", "query": 'DISKSAT A', "identifier": '67222', "source": "celestrak"}},
+        {"name": 'QPS-SAR-15 (SUKUNAMI-I)', "spec": {"kind": "satellite", "query": 'QPS-SAR-15 (SUKUNAMI-I)', "identifier": '67228', "source": "celestrak"}},
+        {"name": 'MR-2', "spec": {"kind": "satellite", "query": 'MR-2', "identifier": '67556', "source": "celestrak"}},
+        {"name": 'MR-1', "spec": {"kind": "satellite", "query": 'MR-1', "identifier": '67557', "source": "celestrak"}},
+        {"name": 'NEONSAT-1A', "spec": {"kind": "satellite", "query": 'NEONSAT-1A', "identifier": '67614', "source": "celestrak"}},
+        {"name": 'GLOBAL-34', "spec": {"kind": "satellite", "query": 'GLOBAL-34', "identifier": '68098', "source": "celestrak"}},
+        {"name": 'STRIX-6', "spec": {"kind": "satellite", "query": 'STRIX-6', "identifier": '68291', "source": "celestrak"}},
+        {"name": 'LPNTSAT-001 (IOD-1)', "spec": {"kind": "satellite", "query": 'LPNTSAT-001 (IOD-1)', "identifier": '68408', "source": "celestrak"}},
+        {"name": 'LPNTSAT-002 (IOD-2)', "spec": {"kind": "satellite", "query": 'LPNTSAT-002 (IOD-2)', "identifier": '68409', "source": "celestrak"}},
+        {"name": 'FSI-SAT2', "spec": {"kind": "satellite", "query": 'FSI-SAT2', "identifier": '68792', "source": "celestrak"}},
+        {"name": 'KAKUSHIN RISING OBJECT B', "spec": {"kind": "satellite", "query": 'KAKUSHIN RISING OBJECT B', "identifier": '68793', "source": "celestrak"}},
+        {"name": 'KAKUSHIN RISING OBJECT C', "spec": {"kind": "satellite", "query": 'KAKUSHIN RISING OBJECT C', "identifier": '68794', "source": "celestrak"}},
+        {"name": 'ORIGAMISAT-2', "spec": {"kind": "satellite", "query": 'ORIGAMISAT-2', "identifier": '68795', "source": "celestrak"}},
+        {"name": 'ARICA-2', "spec": {"kind": "satellite", "query": 'ARICA-2', "identifier": '68796', "source": "celestrak"}},
+        {"name": 'WASEDA-SAT-ZERO-II', "spec": {"kind": "satellite", "query": 'WASEDA-SAT-ZERO-II', "identifier": '68797', "source": "celestrak"}},
+        {"name": 'MAGNARO-II', "spec": {"kind": "satellite", "query": 'MAGNARO-II', "identifier": '68798', "source": "celestrak"}},
+        {"name": 'KAKUSHIN RISING OBJECT H', "spec": {"kind": "satellite", "query": 'KAKUSHIN RISING OBJECT H', "identifier": '68799', "source": "celestrak"}},
+        {"name": 'STRIX-7', "spec": {"kind": "satellite", "query": 'STRIX-7', "identifier": '69177', "source": "celestrak"}},
+        {"name": 'VICTUS HAZE PUMA', "spec": {"kind": "satellite", "query": 'VICTUS HAZE PUMA', "identifier": '69646', "source": "celestrak"}},
+        {"name": 'STRIX-8', "spec": {"kind": "satellite", "query": 'STRIX-8', "identifier": '69701', "source": "celestrak"}},
+    ],
+}
 
 
 class PointerTrackingService:
@@ -786,9 +964,9 @@ class PointerTrackingService:
         self._last_state = None
         self._last_command = None
         self._last_error = None
-        self._horizon_mode_enabled = False
-        self._horizon_selected_preset: str | None = None
-        self._preset_target_cache: dict[str, object] = {}
+        self._horizon_mode_list: str | None = None
+        self._horizon_selected_item: str | None = None
+        self._target_cache: dict[tuple[str, str], object] = {}
         self._lock = threading.Lock()
         self._pointer_lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -821,8 +999,8 @@ class PointerTrackingService:
                 "servo_command": self._last_command,
                 "error": self._last_error,
                 "servo_enabled": self._pointer is not None,
-                "horizon_mode": self._horizon_mode_enabled,
-                "horizon_selected_preset": self._horizon_selected_preset,
+                "horizon_mode_list": self._horizon_mode_list,
+                "horizon_selected_item": self._horizon_selected_item,
             }
 
     def search(self, query: str, kind: str) -> list[dict]:
@@ -851,94 +1029,133 @@ class PointerTrackingService:
         )
         target = self.resolver.resolve(spec, self.observer_cfg)
         with self._lock:
-            self._horizon_mode_enabled = False
-            self._horizon_selected_preset = None
+            self._horizon_mode_list = None
+            self._horizon_selected_item = None
             self._active_spec = spec
             self._active_target = target
             self._last_error = None
 
-    def list_presets(self) -> list[dict]:
+    def _load_all_lists(self) -> dict[str, list[dict]]:
         if not self.preset_store.exists():
-            return []
-        payload = json.loads(self.preset_store.read_text())
-        return payload.get("presets", [])
+            payload = {}
+        else:
+            payload = json.loads(self.preset_store.read_text())
+        if "lists" in payload:
+            lists = payload["lists"]
+        else:
+            # Legacy single-list shape: {"presets": [...]}
+            lists = {"presets": payload.get("presets", [])}
+        seeded = False
+        for list_id, default_items in DEFAULT_LISTS.items():
+            if list_id not in lists:
+                lists[list_id] = [dict(item) for item in default_items]
+                seeded = True
+        if seeded:
+            self._save_all_lists(lists)
+        return lists
 
-    def save_current_preset(self, name: str):
+    def _save_all_lists(self, lists: dict[str, list[dict]]) -> None:
+        self.preset_store.write_text(json.dumps({"lists": lists}, indent=2, sort_keys=True) + "\n")
+
+    def list_items(self, list_id: str) -> list[dict]:
+        return self._load_all_lists().get(list_id, [])
+
+    def save_current_item(self, list_id: str, name: str):
         with self._lock:
             if self._active_spec is None:
                 raise RuntimeError("No active target to save.")
-            presets = self.list_presets()
-            filtered = [preset for preset in presets if preset["name"] != name]
-            filtered.append({"name": name, "spec": asdict(self._active_spec)})
-            self.preset_store.write_text(json.dumps({"presets": filtered}, indent=2, sort_keys=True) + "\n")
+            lists = self._load_all_lists()
+            items = [item for item in lists.get(list_id, []) if item["name"] != name]
+            items.append({"name": name, "spec": asdict(self._active_spec)})
+            lists[list_id] = items
+            self._save_all_lists(lists)
 
-    def delete_preset(self, name: str):
-        presets = [preset for preset in self.list_presets() if preset["name"] != name]
-        self.preset_store.write_text(json.dumps({"presets": presets}, indent=2, sort_keys=True) + "\n")
-        self._preset_target_cache.pop(name, None)
+    def delete_item(self, list_id: str, name: str):
+        lists = self._load_all_lists()
+        lists[list_id] = [item for item in lists.get(list_id, []) if item["name"] != name]
+        self._save_all_lists(lists)
+        self._target_cache.pop((list_id, name), None)
 
-    def activate_preset(self, name: str):
-        for preset in self.list_presets():
-            if preset["name"] == name:
-                self.set_active_target(preset["spec"])
+    def activate_item(self, list_id: str, name: str):
+        for item in self.list_items(list_id):
+            if item["name"] == name:
+                self.set_active_target(item["spec"])
                 return
-        raise RuntimeError(f"Preset '{name}' was not found.")
+        raise RuntimeError(f"'{name}' was not found.")
 
-    def reorder_presets(self, names: list[str]):
-        presets = self.list_presets()
-        by_name = {preset["name"]: preset for preset in presets}
+    def reorder_items(self, list_id: str, names: list[str]):
+        lists = self._load_all_lists()
+        items = lists.get(list_id, [])
+        by_name = {item["name"]: item for item in items}
         if set(names) != set(by_name):
-            raise RuntimeError("Reorder list must contain exactly the current preset names.")
-        reordered = [by_name[name] for name in names]
-        self.preset_store.write_text(json.dumps({"presets": reordered}, indent=2, sort_keys=True) + "\n")
+            raise RuntimeError("Reorder list must contain exactly the current item names.")
+        lists[list_id] = [by_name[name] for name in names]
+        self._save_all_lists(lists)
 
-    def set_horizon_mode(self, enabled: bool):
+    def reset_list(self, list_id: str):
+        if list_id not in DEFAULT_LISTS:
+            raise RuntimeError(f"'{list_id}' has no default configuration to reset to.")
+        lists = self._load_all_lists()
+        lists[list_id] = [dict(item) for item in DEFAULT_LISTS[list_id]]
+        self._save_all_lists(lists)
+        for key in [key for key in self._target_cache if key[0] == list_id]:
+            del self._target_cache[key]
+
+    def set_horizon_mode(self, list_id: str | None):
         with self._lock:
-            self._horizon_mode_enabled = bool(enabled)
-            if enabled:
+            self._horizon_mode_list = list_id
+            if list_id is not None:
                 self._active_spec = None
                 self._active_target = None
             else:
-                self._horizon_selected_preset = None
+                self._horizon_selected_item = None
 
-    def _resolve_preset_state(self, name: str, spec_payload: dict, target_time):
+    def _resolve_item_state(self, list_id: str, name: str, spec_payload: dict, target_time):
         spec = TargetSpec(
             kind=spec_payload.get("kind", "auto"),
             query=spec_payload.get("query", ""),
             source=spec_payload.get("source"),
             identifier=spec_payload.get("identifier"),
         )
-        target = self._preset_target_cache.get(name)
+        cache_key = (list_id, name)
+        target = self._target_cache.get(cache_key)
         if target is None:
             target = self.resolver.resolve(spec, self.observer_cfg)
-            self._preset_target_cache[name] = target
+            self._target_cache[cache_key] = target
         try:
             state = target.state_at(target_time, self._observer_context)
         except TargetResolutionError:
             target = self.resolver.resolve(spec, self.observer_cfg)
-            self._preset_target_cache[name] = target
+            self._target_cache[cache_key] = target
             state = target.state_at(target_time, self._observer_context)
         return spec, target, state
 
-    def list_presets_with_state(self) -> list[dict]:
+    def list_items_with_state(self, list_id: str) -> list[dict]:
         target_time = self.resolver.ts.now()
-        results = []
-        for preset in self.list_presets():
-            name = preset["name"]
-            entry = {"name": name, "spec": preset["spec"], "state": None, "error": None}
+        items = self.list_items(list_id)
+
+        def resolve_one(item: dict) -> dict:
+            name = item["name"]
+            entry = {"name": name, "spec": item["spec"], "state": None, "error": None}
             try:
-                _, _, state = self._resolve_preset_state(name, preset["spec"], target_time)
+                _, _, state = self._resolve_item_state(list_id, name, item["spec"], target_time)
                 entry["state"] = state.as_dict()
             except Exception as exc:
                 entry["error"] = str(exc)
-            results.append(entry)
-        return results
+            return entry
 
-    def _select_horizon_target(self, target_time):
-        for preset in self.list_presets():
-            name = preset["name"]
+        if len(items) <= 1:
+            return [resolve_one(item) for item in items]
+        # Large lists (e.g. dozens of satellites) resolve/propagate independently
+        # of each other, so fan them out rather than doing it one at a time.
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            return list(pool.map(resolve_one, items))
+
+    def _select_horizon_target(self, list_id: str, target_time):
+        for item in self.list_items(list_id):
+            name = item["name"]
             try:
-                spec, target, state = self._resolve_preset_state(name, preset["spec"], target_time)
+                spec, target, state = self._resolve_item_state(list_id, name, item["spec"], target_time)
             except Exception:
                 continue
             if state.is_visible:
@@ -955,8 +1172,8 @@ class PointerTrackingService:
         if self._pointer is None:
             raise RuntimeError("Servo output is disabled (--disable-servo).")
         with self._lock:
-            self._horizon_mode_enabled = False
-            self._horizon_selected_preset = None
+            self._horizon_mode_list = None
+            self._horizon_selected_item = None
             self._active_spec = None
             self._active_target = None
         with self._pointer_lock:
@@ -984,26 +1201,26 @@ class PointerTrackingService:
     def _run_loop(self):
         while not self._stop_event.wait(self.update_seconds):
             with self._lock:
-                horizon_mode = self._horizon_mode_enabled
+                horizon_list = self._horizon_mode_list
                 active_spec = self._active_spec
                 active_target = self._active_target
 
             target_time = self.resolver.ts.now()
 
-            if horizon_mode:
+            if horizon_list is not None:
                 try:
-                    selected = self._select_horizon_target(target_time)
+                    selected = self._select_horizon_target(horizon_list, target_time)
                 except Exception as exc:
                     with self._lock:
                         self._last_error = str(exc)
                     continue
                 if selected is None:
                     with self._lock:
-                        self._horizon_selected_preset = None
+                        self._horizon_selected_item = None
                         self._active_spec = None
                         self._active_target = None
                         self._last_state = None
-                        self._last_error = "No saved presets are currently above the horizon."
+                        self._last_error = f"No items in '{horizon_list}' are currently above the horizon."
                     continue
                 name, spec, target, state = selected
                 command = None
@@ -1011,7 +1228,7 @@ class PointerTrackingService:
                     with self._pointer_lock:
                         command = self._pointer.point(state.az_deg, state.alt_deg)
                 with self._lock:
-                    self._horizon_selected_preset = name
+                    self._horizon_selected_item = name
                     self._active_spec = spec
                     self._active_target = target
                     self._last_state = state
@@ -1116,13 +1333,14 @@ def serve_web_app(
                 self._send_json({"matches": service.search(query, kind)})
                 return
 
-            if parsed.path == "/api/presets":
-                self._send_json({"presets": service.list_presets()})
-                return
-
-            if parsed.path == "/api/presets/status":
-                self._send_json({"presets": service.list_presets_with_state()})
-                return
+            if parsed.path.startswith("/api/lists/"):
+                segments = parsed.path[len("/api/lists/"):].strip("/").split("/")
+                if len(segments) == 1 and segments[0]:
+                    self._send_json({"items": service.list_items(unquote(segments[0]))})
+                    return
+                if len(segments) == 2 and segments[1] == "status":
+                    self._send_json({"items": service.list_items_with_state(unquote(segments[0]))})
+                    return
 
             if parsed.path == "/api/servo/status":
                 try:
@@ -1146,27 +1364,30 @@ def serve_web_app(
                     self._send_json({"ok": True})
                     return
 
-                if parsed.path == "/api/presets":
-                    payload = self._read_json()
-                    service.save_current_preset(payload["name"])
-                    self._send_json({"ok": True})
-                    return
-
-                if parsed.path.startswith("/api/presets/") and parsed.path.endswith("/activate"):
-                    name = parsed.path[len("/api/presets/"):-len("/activate")].strip("/")
-                    service.activate_preset(name)
-                    self._send_json({"ok": True})
-                    return
-
-                if parsed.path == "/api/presets/reorder":
-                    payload = self._read_json()
-                    service.reorder_presets(payload["names"])
-                    self._send_json({"ok": True})
-                    return
+                if parsed.path.startswith("/api/lists/"):
+                    segments = parsed.path[len("/api/lists/"):].strip("/").split("/")
+                    if len(segments) == 1 and segments[0]:
+                        payload = self._read_json()
+                        service.save_current_item(unquote(segments[0]), payload["name"])
+                        self._send_json({"ok": True})
+                        return
+                    if len(segments) == 2 and segments[1] == "reorder":
+                        payload = self._read_json()
+                        service.reorder_items(unquote(segments[0]), payload["names"])
+                        self._send_json({"ok": True})
+                        return
+                    if len(segments) == 2 and segments[1] == "reset":
+                        service.reset_list(unquote(segments[0]))
+                        self._send_json({"ok": True})
+                        return
+                    if len(segments) == 3 and segments[2] == "activate":
+                        service.activate_item(unquote(segments[0]), unquote(segments[1]))
+                        self._send_json({"ok": True})
+                        return
 
                 if parsed.path == "/api/horizon-mode":
                     payload = self._read_json()
-                    service.set_horizon_mode(bool(payload["enabled"]))
+                    service.set_horizon_mode(payload.get("list"))
                     self._send_json({"ok": True})
                     return
 
@@ -1201,15 +1422,16 @@ def serve_web_app(
 
         def do_DELETE(self):
             parsed = urlparse(self.path)
-            if parsed.path.startswith("/api/presets/"):
-                name = parsed.path[len("/api/presets/"):].strip("/")
-                try:
-                    service.delete_preset(name)
-                    self._send_json({"ok": True})
-                    return
-                except Exception as exc:
-                    self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-                    return
+            if parsed.path.startswith("/api/lists/"):
+                segments = parsed.path[len("/api/lists/"):].strip("/").split("/")
+                if len(segments) == 2:
+                    try:
+                        service.delete_item(unquote(segments[0]), unquote(segments[1]))
+                        self._send_json({"ok": True})
+                        return
+                    except Exception as exc:
+                        self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                        return
 
             self._send_json({"error": "Not found."}, status=HTTPStatus.NOT_FOUND)
 

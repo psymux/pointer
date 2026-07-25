@@ -95,6 +95,13 @@ Serving pointer control UI at http://0.0.0.0:8765
   From your phone (same network): http://192.168.1.42:8765
 ```
 
-Open that second URL in your phone's browser to search for targets (satellites, planets, stars, constellations, deep-sky objects, spacecraft) and tap **Track** to point at one. Save frequently-used targets as presets for one-tap recall.
+Open that second URL in your phone's browser to search for targets (satellites, planets, stars, constellations, deep-sky objects, spacecraft) and tap **Track** to point at one.
+
+The UI keeps two target lists, each showing whether every entry is currently above or below the horizon:
+
+- **Saved Presets** — your own targets, saved for one-tap recall.
+- **Electron Payloads** — every Rocket Lab Electron payload still in orbit (rocket bodies excluded), built in. Edit it freely; **Reset to default** restores the shipped list.
+
+Either list can be put into **horizon mode**, where the pointer automatically tracks the highest-priority entry that is currently above the horizon, re-selecting as objects rise and set. Reorder entries with ▲/▼ to set that priority. Only one list drives horizon mode at a time.
 
 To restrict access to just the Pi itself, pass `--host 127.0.0.1`. There is no authentication, so anyone on your network can control the pointer while the server is running — fine for a home LAN, but avoid exposing the port to the public internet (e.g. via router port-forwarding) without adding your own access control.
