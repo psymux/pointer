@@ -360,10 +360,18 @@ HTML_PAGE = """<!doctype html>
       }
 
       if (!payload.servo_enabled) {
+        // A servo that was switched off is normal; one that will not attach is not.
         const note = document.createElement('div');
-        note.className = 'muted';
         note.style.marginTop = '10px';
-        note.textContent = 'Servo output is disabled (preview only).';
+        if (payload.servo_disabled) {
+          note.className = 'muted';
+          note.textContent = 'Servo output is disabled (preview only).';
+        } else {
+          note.className = 'error-banner';
+          note.textContent = payload.servo_error
+            ? `Servo is not connected: ${payload.servo_error} — still tracking, retrying in the background.`
+            : 'Servo is not connected — still tracking, retrying in the background.';
+        }
         el.appendChild(note);
       }
 
@@ -764,8 +772,16 @@ HTML_PAGE = """<!doctype html>
         azSlider.disabled = true;
         altSlider.disabled = true;
         setTorqueButtonLabel(false);
-        grid.innerHTML = '<div class="muted">Servo output is disabled on the server (--disable-servo).</div>';
-        err.style.display = 'none';
+        if (payload.disabled) {
+          grid.innerHTML = '<div class="muted">Servo output is disabled on the server (--disable-servo).</div>';
+          err.style.display = 'none';
+        } else {
+          grid.innerHTML = '<div class="muted">Waiting for the servo bus — retrying in the background.</div>';
+          err.style.display = '';
+          err.textContent = payload.error
+            ? `Servo is not connected: ${payload.error}`
+            : 'Servo is not connected.';
+        }
         return;
       }
 
@@ -1010,6 +1026,12 @@ DEFAULT_LISTS: dict[str, list[dict]] = {
 }
 
 
+# The servo bus often is not ready when the board boots (the pointer powers up
+# on a separate supply), so the web app comes up without it and keeps retrying
+# this often rather than dying and leaving nothing to look at.
+SERVO_RETRY_SECONDS = 10.0
+
+
 class PointerTrackingService:
     def __init__(
         self,
@@ -1044,15 +1066,78 @@ class PointerTrackingService:
         self._pointer_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
+        self._servo_error: str | None = None
+        self._servo_retry_after = 0.0
 
         if not self.disable_servo:
+            self._try_open_pointer()
+
+    def _try_open_pointer(self) -> bool:
+        """Attach to the servo bus, recording rather than raising on failure.
+
+        Returns True once a pointer is connected. Safe to call as often as you
+        like: a pointer that is already open is left alone, and attempts after
+        a failure are held off so a dead bus cannot become a hot loop on the
+        serial port.
+        """
+        if self._pointer is not None:
+            return True
+        if time.monotonic() < self._servo_retry_after:
+            return False
+
+        self._servo_retry_after = time.monotonic() + SERVO_RETRY_SECONDS
+        pointer = None
+        try:
             if (
                 self.pointer_config["servo"].get("base_reference_ticks") is None
                 or self.pointer_config["servo"].get("alt_reference_ticks") is None
             ):
-                raise RuntimeError("Missing servo reference ticks; run --set-reference before enabling web tracking.")
-            self._pointer = self.pointer_factory(self.pointer_config)
-            self._pointer.open()
+                raise RuntimeError(
+                    "Missing servo reference ticks; run --set-reference before enabling web tracking."
+                )
+            pointer = self.pointer_factory(self.pointer_config)
+            pointer.open()
+        except Exception as exc:
+            # A half-built pointer still holds the serial port, which would stop
+            # the next retry from ever succeeding.
+            if pointer is not None:
+                try:
+                    pointer.close()
+                except Exception:
+                    pass
+            with self._lock:
+                self._servo_error = str(exc)
+            print(f"Servo unavailable, continuing without it: {exc}", file=sys.stderr)
+            return False
+
+        with self._lock:
+            self._pointer = pointer
+            self._servo_error = None
+        return True
+
+    def _drop_pointer(self, exc: Exception):
+        """Let go of the bus after a command fails, so the retry path can reattach."""
+        with self._lock:
+            pointer, self._pointer = self._pointer, None
+            self._servo_error = str(exc)
+        self._servo_retry_after = time.monotonic() + SERVO_RETRY_SECONDS
+        if pointer is not None:
+            try:
+                pointer.close()
+            except Exception:
+                pass
+        print(f"Lost the servo bus, will keep retrying: {exc}", file=sys.stderr)
+
+    def _point_at(self, state):
+        """Command the servos, returning None when there are none attached."""
+        if self._pointer is None:
+            return None
+        try:
+            with self._pointer_lock:
+                return self._pointer.point(state.az_deg, state.alt_deg)
+        except Exception as exc:
+            self._drop_pointer(exc)
+            return None
 
     def start(self):
         self._thread.start()
@@ -1072,6 +1157,8 @@ class PointerTrackingService:
                 "servo_command": self._last_command,
                 "error": self._last_error,
                 "servo_enabled": self._pointer is not None,
+                "servo_disabled": self.disable_servo,
+                "servo_error": self._servo_error,
                 "horizon_mode_list": self._horizon_mode_list,
                 "horizon_selected_item": self._horizon_selected_item,
             }
@@ -1235,22 +1322,40 @@ class PointerTrackingService:
                 return name, spec, target, state
         return None
 
+    def _no_servo_error(self) -> RuntimeError:
+        """Explain which of the two reasons there is no pointer to command."""
+        if self.disable_servo:
+            return RuntimeError("Servo output is disabled (--disable-servo).")
+        with self._lock:
+            detail = self._servo_error
+        if detail:
+            return RuntimeError(f"Servo is not connected: {detail}")
+        return RuntimeError("Servo is not connected.")
+
     def set_torque_enabled(self, enabled: bool):
         if self._pointer is None:
-            raise RuntimeError("Servo output is disabled (--disable-servo).")
-        with self._pointer_lock:
-            self._pointer.set_torque_enabled(bool(enabled))
+            raise self._no_servo_error()
+        try:
+            with self._pointer_lock:
+                self._pointer.set_torque_enabled(bool(enabled))
+        except Exception as exc:
+            self._drop_pointer(exc)
+            raise
 
     def manual_point(self, az_deg: float, alt_deg: float) -> dict:
         if self._pointer is None:
-            raise RuntimeError("Servo output is disabled (--disable-servo).")
+            raise self._no_servo_error()
         with self._lock:
             self._horizon_mode_list = None
             self._horizon_selected_item = None
             self._active_spec = None
             self._active_target = None
-        with self._pointer_lock:
-            command = self._pointer.point(float(az_deg), float(alt_deg))
+        try:
+            with self._pointer_lock:
+                command = self._pointer.point(float(az_deg), float(alt_deg))
+        except Exception as exc:
+            self._drop_pointer(exc)
+            raise
         with self._lock:
             self._last_command = command
             self._last_state = None
@@ -1259,9 +1364,14 @@ class PointerTrackingService:
 
     def read_servo_status(self) -> dict:
         if self._pointer is None:
-            return {"available": False}
-        with self._pointer_lock:
-            status = self._pointer.read_status()
+            with self._lock:
+                return {"available": False, "disabled": self.disable_servo, "error": self._servo_error}
+        try:
+            with self._pointer_lock:
+                status = self._pointer.read_status()
+        except Exception as exc:
+            self._drop_pointer(exc)
+            return {"available": False, "error": str(exc)}
         status["available"] = True
         return status
 
@@ -1273,6 +1383,9 @@ class PointerTrackingService:
 
     def _run_loop(self):
         while not self._stop_event.wait(self.update_seconds):
+            if not self.disable_servo:
+                self._try_open_pointer()
+
             with self._lock:
                 horizon_list = self._horizon_mode_list
                 active_spec = self._active_spec
@@ -1296,10 +1409,7 @@ class PointerTrackingService:
                         self._last_error = f"No items in '{horizon_list}' are currently above the horizon."
                     continue
                 name, spec, target, state = selected
-                command = None
-                if self._pointer is not None:
-                    with self._pointer_lock:
-                        command = self._pointer.point(state.az_deg, state.alt_deg)
+                command = self._point_at(state)
                 with self._lock:
                     self._horizon_selected_item = name
                     self._active_spec = spec
@@ -1318,10 +1428,7 @@ class PointerTrackingService:
                 except TargetResolutionError:
                     active_target = self.resolver.resolve(active_spec, self.observer_cfg)
                     state = active_target.state_at(target_time, self._observer_context)
-                command = None
-                if self._pointer is not None:
-                    with self._pointer_lock:
-                        command = self._pointer.point(state.az_deg, state.alt_deg)
+                command = self._point_at(state)
                 with self._lock:
                     self._active_target = active_target
                     self._last_state = state
