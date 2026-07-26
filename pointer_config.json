@@ -1,6 +1,7 @@
 {
   "display": {
-    "enabled": true
+    "enabled": true,
+    "rotate": 180
   },
   "observer": {
     "elevation_m": 0.0,
