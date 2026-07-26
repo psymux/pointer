@@ -1,4 +1,7 @@
 {
+  "display": {
+    "enabled": true
+  },
   "observer": {
     "elevation_m": 0.0,
     "lat": -36.8485,
