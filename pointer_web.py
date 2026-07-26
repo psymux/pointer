@@ -123,6 +123,28 @@ HTML_PAGE = """<!doctype html>
       color: var(--danger);
       font-size: 0.9rem;
     }
+    .tabs {
+      display: flex;
+      gap: 8px;
+      padding: 6px;
+      border-radius: 14px;
+      background: rgba(16, 37, 45, 0.88);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .tabs button {
+      flex: 1;
+      background: transparent;
+      color: var(--muted);
+      font-weight: 600;
+      padding: 10px 8px;
+    }
+    .tabs button.active { background: var(--accent); color: #1d1b17; font-weight: 700; }
+    .tab-panel { display: grid; gap: 16px; }
+    .tab-panel[hidden] { display: none; }
+    .section-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
+    .section-head h2 { margin: 0; }
+    .collapse-btn { flex: 0 0 auto; }
+    [hidden] { display: none; }
     .slider-field { display: grid; gap: 6px; margin-top: 14px; }
     .slider-field label { display: flex; justify-content: space-between; font-size: 0.9rem; color: var(--muted); }
     .slider-field input[type="range"] {
@@ -137,102 +159,170 @@ HTML_PAGE = """<!doctype html>
 </head>
 <body>
   <main>
-    <section>
-      <h1>Pointer Control</h1>
-      <form class="row" id="search-form">
-        <input
-          id="query"
-          placeholder="Target name, ID, or catalog entry"
-          autocomplete="off"
-          autocapitalize="off"
-          autocorrect="off"
-          spellcheck="false"
-          enterkeyhint="search"
-        >
-        <select id="kind">
-          <option value="auto">Auto</option>
-          <option value="satellite">Earth satellite</option>
-          <option value="solar-system">Solar system</option>
-          <option value="spacecraft">Interplanetary spacecraft</option>
-          <option value="star">Star</option>
-          <option value="constellation">Constellation</option>
-          <option value="dso">Deep sky</option>
-        </select>
-        <button type="submit">Search</button>
-      </form>
-      <div id="action-error" class="error-banner" style="display: none;"></div>
-    </section>
+    <h1 style="margin: 0;">Pointer Control</h1>
+    <nav class="tabs" id="tabs">
+      <button type="button" class="active" data-tab="track">Track</button>
+      <button type="button" data-tab="control">Control</button>
+      <button type="button" data-tab="settings">Settings</button>
+    </nav>
+    <div id="action-error" class="error-banner" style="display: none;"></div>
 
-    <section>
-      <h2>Active Status</h2>
-      <div id="status" class="status-empty">Loading…</div>
-    </section>
+    <div class="tab-panel" id="tab-track">
+      <section>
+        <form class="row" id="search-form">
+          <input
+            id="query"
+            placeholder="Target name, ID, or catalog entry"
+            autocomplete="off"
+            autocapitalize="off"
+            autocorrect="off"
+            spellcheck="false"
+            enterkeyhint="search"
+          >
+          <select id="kind">
+            <option value="auto">Auto</option>
+            <option value="satellite">Earth satellite</option>
+            <option value="solar-system">Solar system</option>
+            <option value="spacecraft">Interplanetary spacecraft</option>
+            <option value="star">Star</option>
+            <option value="constellation">Constellation</option>
+            <option value="dso">Deep sky</option>
+          </select>
+          <button type="submit">Search</button>
+        </form>
+      </section>
 
-    <section id="display-section" style="display: none;">
-      <h2>e-Paper Display</h2>
-      <div id="display-status"></div>
-    </section>
+      <section>
+        <h2>Active Status</h2>
+        <div id="status" class="status-empty">Loading…</div>
+      </section>
 
-    <section>
-      <h2>Search Results</h2>
-      <ul id="results"><li class="muted">No search yet.</li></ul>
-    </section>
+      <section>
+        <h2>Search Results</h2>
+        <ul id="results"><li class="muted">No search yet.</li></ul>
+      </section>
 
-    <section>
-      <h2>Saved Presets</h2>
-      <div class="row">
-        <input id="presets-name" placeholder="Preset name">
-        <button class="secondary" onclick="saveCurrentItem('presets')">Save current target</button>
-      </div>
-      <div class="row" style="margin-top: 10px;">
-        <button id="presets-horizon-btn" class="secondary" onclick="toggleHorizonMode('presets')">Horizon mode: …</button>
-      </div>
-      <div id="presets-horizon-note" class="muted" style="display: none; margin-top: 6px;"></div>
-      <ul id="presets-list" style="margin-top: 10px;"><li class="muted">Loading…</li></ul>
-    </section>
+      <section>
+        <div class="section-head">
+          <h2>Saved Presets</h2>
+          <button id="presets-collapse" class="secondary collapse-btn" onclick="toggleCollapse('presets')">Hide</button>
+        </div>
+        <div id="presets-body">
+          <div class="row">
+            <input id="presets-name" placeholder="Preset name">
+            <button class="secondary" onclick="saveCurrentItem('presets')">Save current target</button>
+          </div>
+          <div class="row" style="margin-top: 10px;">
+            <button id="presets-horizon-btn" class="secondary" onclick="toggleHorizonMode('presets')">Horizon mode: …</button>
+          </div>
+          <div id="presets-horizon-note" class="muted" style="display: none; margin-top: 6px;"></div>
+          <ul id="presets-list" style="margin-top: 10px;"><li class="muted">Loading…</li></ul>
+        </div>
+      </section>
 
-    <section>
-      <h2>Electron Payloads</h2>
-      <div class="muted">Rocket Lab Electron payloads (rocket bodies excluded).</div>
-      <div class="row" style="margin-top: 10px;">
-        <input id="electron-name" placeholder="Item name">
-        <button class="secondary" onclick="saveCurrentItem('electron')">Save current target</button>
-        <button class="secondary" onclick="resetList('electron')">Reset to default</button>
-      </div>
-      <div class="row" style="margin-top: 10px;">
-        <button id="electron-horizon-btn" class="secondary" onclick="toggleHorizonMode('electron')">Horizon mode: …</button>
-      </div>
-      <div id="electron-horizon-note" class="muted" style="display: none; margin-top: 6px;"></div>
-      <ul id="electron-list" style="margin-top: 10px;"><li class="muted">Loading…</li></ul>
-    </section>
+      <section>
+        <div class="section-head">
+          <h2>Electron Payloads</h2>
+          <button id="electron-collapse" class="secondary collapse-btn" onclick="toggleCollapse('electron')">Hide</button>
+        </div>
+        <div id="electron-body">
+          <div class="muted">Rocket Lab Electron payloads (rocket bodies excluded).</div>
+          <div class="row" style="margin-top: 10px;">
+            <input id="electron-name" placeholder="Item name">
+            <button class="secondary" onclick="saveCurrentItem('electron')">Save current target</button>
+            <button class="secondary" onclick="resetList('electron')">Reset to default</button>
+          </div>
+          <div class="row" style="margin-top: 10px;">
+            <button id="electron-horizon-btn" class="secondary" onclick="toggleHorizonMode('electron')">Horizon mode: …</button>
+          </div>
+          <div id="electron-horizon-note" class="muted" style="display: none; margin-top: 6px;"></div>
+          <ul id="electron-list" style="margin-top: 10px;"><li class="muted">Loading…</li></ul>
+        </div>
+      </section>
+    </div>
 
-    <section>
-      <h2>Manual Control</h2>
-      <div class="row">
-        <button id="torque-btn" class="secondary" onclick="toggleTorque()" disabled>Torque: …</button>
-      </div>
-      <div class="slider-field">
-        <label for="az-slider"><span>Azimuth</span><span id="az-value">–°</span></label>
-        <input type="range" id="az-slider" min="0" max="360" step="0.5" disabled>
-      </div>
-      <div class="slider-field">
-        <label for="alt-slider"><span>Altitude</span><span id="alt-value">–°</span></label>
-        <input type="range" id="alt-slider" min="-90" max="90" step="0.5" disabled>
-      </div>
-      <div id="servo-status" class="status-grid" style="margin-top: 14px;"></div>
-      <div id="servo-error" class="error-banner" style="display: none;"></div>
-    </section>
+    <div class="tab-panel" id="tab-control" hidden>
+      <section>
+        <h2>Manual Control</h2>
+        <div class="muted">Moving either slider takes over from whatever is being tracked.</div>
+        <div class="row" style="margin-top: 12px;">
+          <button id="torque-btn" class="secondary" onclick="toggleTorque()" disabled>Torque: …</button>
+        </div>
+        <div class="slider-field">
+          <label for="az-slider"><span>Azimuth</span><span id="az-value">–°</span></label>
+          <input type="range" id="az-slider" min="0" max="360" step="0.5" disabled>
+        </div>
+        <div class="slider-field">
+          <label for="alt-slider"><span>Altitude</span><span id="alt-value">–°</span></label>
+          <input type="range" id="alt-slider" min="-90" max="90" step="0.5" disabled>
+        </div>
+        <div id="servo-status" class="status-grid" style="margin-top: 14px;"></div>
+        <div id="servo-error" class="error-banner" style="display: none;"></div>
+      </section>
 
-    <section>
-      <h2>Space-Track.org Credentials</h2>
-      <div id="spacetrack-status" class="muted">Loading…</div>
-      <form class="row" id="spacetrack-form" style="margin-top: 10px;">
-        <input id="spacetrack-identity" placeholder="Username or email" autocomplete="off">
-        <input id="spacetrack-password" type="password" placeholder="Password" autocomplete="off">
-        <button type="submit">Save</button>
-      </form>
-      <div id="spacetrack-error" class="error-banner" style="display: none;"></div>
-    </section>
+      <section>
+        <h2>Reference Pose</h2>
+        <div class="muted">
+          Tell the pointer where it is aimed right now; every angle it commands
+          afterwards is measured from that pose.
+        </div>
+        <div id="calibration-assumed" class="error-banner" style="display: none;"></div>
+        <div id="calibration-pose" class="status-grid" style="margin-top: 14px;"></div>
+        <div class="muted" style="margin-top: 12px;">Turn torque off under Manual Control above to aim the pointer by hand, then save the pose here.</div>
+        <div class="row" style="margin-top: 14px;">
+          <input id="cal-ref-az" type="number" step="0.1" placeholder="Azimuth now (°)" inputmode="decimal">
+          <input id="cal-ref-alt" type="number" step="0.1" placeholder="Altitude now (°)" inputmode="decimal">
+          <button onclick="setReferencePose()">Save as current pose</button>
+        </div>
+        <div class="row" style="margin-top: 10px;">
+          <button class="secondary" onclick="setReferencePose(0, 0)">It's at north / horizon</button>
+          <button class="secondary" onclick="homePointer()">Point at north / horizon</button>
+        </div>
+        <div id="calibration-error" class="error-banner" style="display: none;"></div>
+        <div id="calibration-note" class="muted" style="display: none; margin-top: 10px;"></div>
+      </section>
+
+      <section>
+        <h2>Direction of Rotation</h2>
+        <div class="muted">Reverse an axis that swings away from the target instead of towards it.</div>
+        <div class="row" style="margin-top: 14px;">
+          <button id="cal-base-dir-btn" class="secondary" onclick="toggleDirection('base_dir')">Azimuth: …</button>
+          <button id="cal-alt-dir-btn" class="secondary" onclick="toggleDirection('alt_dir')">Altitude: …</button>
+        </div>
+        <div class="muted" style="margin-top: 10px;">
+          Reversing an axis keeps the reference pose, so the pointer stays correct at that
+          pose and moves the other way from it.
+        </div>
+      </section>
+
+      <section>
+        <h2>Trim</h2>
+        <div class="muted">A constant nudge added to every commanded angle — for correcting a small, even aiming error.</div>
+        <form class="row" id="cal-offsets-form" style="margin-top: 14px;">
+          <input id="cal-az-offset" type="number" step="0.1" placeholder="Azimuth trim (°)" inputmode="decimal">
+          <input id="cal-alt-offset" type="number" step="0.1" placeholder="Altitude trim (°)" inputmode="decimal">
+          <button type="submit">Save trim</button>
+        </form>
+      </section>
+    </div>
+
+    <div class="tab-panel" id="tab-settings" hidden>
+      <section id="display-section" style="display: none;">
+        <h2>e-Paper Display</h2>
+        <div id="display-status"></div>
+      </section>
+
+      <section>
+        <h2>Space-Track.org Credentials</h2>
+        <div id="spacetrack-status" class="muted">Loading…</div>
+        <form class="row" id="spacetrack-form" style="margin-top: 10px;">
+          <input id="spacetrack-identity" placeholder="Username or email" autocomplete="off">
+          <input id="spacetrack-password" type="password" placeholder="Password" autocomplete="off">
+          <button type="submit">Save</button>
+        </form>
+        <div id="spacetrack-error" class="error-banner" style="display: none;"></div>
+      </section>
+    </div>
   </main>
   <script>
     let activeSpec = null;
@@ -487,11 +577,52 @@ HTML_PAGE = """<!doctype html>
       }
     }
 
+    const COLLAPSE_STORAGE_KEY = 'pointer-collapsed-lists';
+    const collapsedLists = {};
+    const listCounts = {};
+
+    function readStoredCollapse() {
+      try {
+        Object.assign(collapsedLists, JSON.parse(localStorage.getItem(COLLAPSE_STORAGE_KEY) || '{}'));
+      } catch (error) {
+        // Storage can be unavailable or hold junk; every list just starts open.
+      }
+    }
+
+    function renderCollapse(listId) {
+      const collapsed = Boolean(collapsedLists[listId]);
+      document.getElementById(`${listId}-body`).hidden = collapsed;
+      const btn = document.getElementById(`${listId}-collapse`);
+      const count = listCounts[listId];
+      btn.textContent = collapsed
+        ? (count == null ? 'Show' : `Show (${count})`)
+        : 'Hide';
+    }
+
+    function toggleCollapse(listId) {
+      collapsedLists[listId] = !collapsedLists[listId];
+      try {
+        localStorage.setItem(COLLAPSE_STORAGE_KEY, JSON.stringify(collapsedLists));
+      } catch (error) {
+        // As above: the collapse still works, it just won't be remembered.
+      }
+      renderCollapse(listId);
+      // Collapsed lists are not polled, so what is on screen went stale.
+      if (!collapsedLists[listId]) refreshList(listId);
+    }
+
+    function refreshVisibleLists() {
+      return Promise.all(MANAGED_LISTS.filter((listId) => !collapsedLists[listId]).map(refreshList));
+    }
+
     async function refreshList(listId) {
       try {
         const payload = await request(`/api/lists/${encodeURIComponent(listId)}/status`);
         const list = document.getElementById(`${listId}-list`);
         list.innerHTML = '';
+        // Shown on the collapsed header, so it survives the list being hidden.
+        listCounts[listId] = payload.items.length;
+        renderCollapse(listId);
         if (!payload.items.length) {
           list.innerHTML = '<li class="muted">No items.</li>';
           return;
@@ -604,7 +735,7 @@ HTML_PAGE = """<!doctype html>
         updateHorizonModeButtons();
         clearActionError();
         await refreshStatus();
-        await Promise.all(MANAGED_LISTS.map(refreshList));
+        await refreshVisibleLists();
       } catch (error) {
         showActionError(`Couldn't toggle horizon mode: ${error.message}`);
       }
@@ -638,7 +769,7 @@ HTML_PAGE = """<!doctype html>
             });
             clearActionError();
             await refreshStatus();
-            await Promise.all(MANAGED_LISTS.map(refreshList));
+            await refreshVisibleLists();
           } catch (error) {
             showActionError(`Couldn't track ${result.display_name}: ${error.message}`);
           }
@@ -675,18 +806,19 @@ HTML_PAGE = """<!doctype html>
     const azSlider = document.getElementById('az-slider');
     const altSlider = document.getElementById('alt-slider');
     const torqueBtn = document.getElementById('torque-btn');
+    let torqueEnabled = false;
     let sliderActive = false;
     let sliderDirty = false;
     let lastSliderSend = 0;
 
     function setTorqueButtonLabel(enabled) {
+      torqueEnabled = enabled;
       torqueBtn.textContent = enabled ? 'Torque: ON (tap to disable)' : 'Torque: OFF (tap to enable)';
       torqueBtn.className = enabled ? 'danger' : 'secondary';
-      torqueBtn.dataset.enabled = String(enabled);
     }
 
     async function toggleTorque() {
-      const enabling = torqueBtn.dataset.enabled !== 'true';
+      const enabling = !torqueEnabled;
       try {
         await request('/api/servo/torque', {
           method: 'POST',
@@ -742,7 +874,7 @@ HTML_PAGE = """<!doctype html>
       sendManualPoint();
       sliderActive = false;
       refreshStatus();
-      MANAGED_LISTS.forEach(refreshList);
+      refreshVisibleLists();
     }
 
     for (const [slider, valueEl, formatter] of [[azSlider, 'az-value', formatAzDeg], [altSlider, 'alt-value', formatAltDeg]]) {
@@ -825,16 +957,181 @@ HTML_PAGE = """<!doctype html>
       }
     }
 
+    let lastServoStatus = null;
+
     async function refreshServoStatus() {
       try {
-        const payload = await request('/api/servo/status');
-        renderServoStatus(payload);
+        lastServoStatus = await request('/api/servo/status');
+        renderServoStatus(lastServoStatus);
+        renderCalibrationPose(lastServoStatus);
       } catch (error) {
+        lastServoStatus = null;
         const err = document.getElementById('servo-error');
         err.style.display = '';
         err.textContent = error.message;
+        renderCalibrationPose(null);
       }
     }
+
+    let calibration = null;
+
+    function showCalibrationError(message) {
+      const el = document.getElementById('calibration-error');
+      el.style.display = message ? '' : 'none';
+      if (message) el.textContent = message;
+    }
+
+    function showCalibrationNote(message) {
+      const el = document.getElementById('calibration-note');
+      el.style.display = message ? '' : 'none';
+      if (message) el.textContent = message;
+    }
+
+    function formatReference(ticks, angleText) {
+      return ticks == null ? 'not set' : `${angleText} at ${ticks} ticks`;
+    }
+
+    function renderCalibrationPose(servo) {
+      const grid = document.getElementById('calibration-pose');
+      grid.innerHTML = '';
+      const stats = [];
+      if (servo && servo.available) {
+        // Where the pointer is right now, which is what a reference pins down.
+        stats.push(['Aimed at', formatAzDeg(servo.base.position_deg)]);
+        stats.push(['Altitude', formatAltDeg(servo.alt.position_deg)]);
+        stats.push(['Az encoder', `${servo.base.position_ticks} ticks`]);
+        stats.push(['Alt encoder', `${servo.alt.position_ticks} ticks`]);
+      }
+      if (calibration) {
+        stats.push(['Az reference', formatReference(calibration.base_reference_ticks, formatAzDeg(calibration.base_reference_az_deg))]);
+        stats.push(['Alt reference', formatReference(calibration.alt_reference_ticks, formatAltDeg(calibration.alt_reference_alt_deg))]);
+      }
+      for (const [label, value] of stats) {
+        const stat = document.createElement('div');
+        stat.className = 'stat';
+        stat.innerHTML = `<div class="label">${label}</div><div class="value" style="font-size: 1rem;">${value}</div>`;
+        grid.appendChild(stat);
+      }
+      if (servo && !servo.available) {
+        const note = document.createElement('div');
+        note.className = 'muted';
+        note.textContent = servo.disabled
+          ? 'Servo output is disabled on the server (--disable-servo); the reference pose cannot be read.'
+          : `Servo is not connected${servo.error ? `: ${servo.error}` : '.'}`;
+        grid.appendChild(note);
+      }
+    }
+
+    function renderCalibration() {
+      if (!calibration) return;
+      // An untouched pointer assumes its encoder zero is north/horizon, which
+      // is drivable but almost certainly wrong — say so until it is set.
+      const assumed = document.getElementById('calibration-assumed');
+      assumed.style.display = calibration.reference_is_assumed ? '' : 'none';
+      assumed.textContent = 'Not calibrated yet: the pointer is assuming its encoder zero is north on the horizon. Aim it and save the pose below.';
+      for (const [key, id, label] of [['base_dir', 'cal-base-dir-btn', 'Azimuth'], ['alt_dir', 'cal-alt-dir-btn', 'Altitude']]) {
+        const btn = document.getElementById(id);
+        const reversed = calibration[key] === -1;
+        btn.textContent = `${label}: ${reversed ? 'reversed' : 'normal'}`;
+        btn.className = reversed ? 'danger' : 'secondary';
+      }
+      for (const [key, id] of [['az_offset_deg', 'cal-az-offset'], ['alt_offset_deg', 'cal-alt-offset']]) {
+        const input = document.getElementById(id);
+        // Leave a value alone while it is being typed into.
+        if (document.activeElement !== input) input.value = calibration[key];
+      }
+    }
+
+    async function refreshCalibration() {
+      try {
+        calibration = await request('/api/calibration');
+        renderCalibration();
+        // The pose panel shows the saved reference alongside the live one.
+        renderCalibrationPose(lastServoStatus);
+      } catch (error) {
+        showCalibrationError(error.message);
+      }
+    }
+
+    async function setReferencePose(az, alt) {
+      const azInput = document.getElementById('cal-ref-az');
+      const altInput = document.getElementById('cal-ref-alt');
+      const azDeg = az === undefined ? parseFloat(azInput.value) : az;
+      const altDeg = alt === undefined ? parseFloat(altInput.value) : alt;
+      if (!Number.isFinite(azDeg) || !Number.isFinite(altDeg)) {
+        showCalibrationError('Enter the azimuth and altitude the pointer is aimed at right now.');
+        return;
+      }
+      try {
+        calibration = await request('/api/calibration/reference', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ az_deg: azDeg, alt_deg: altDeg })
+        });
+        showCalibrationError(null);
+        azInput.value = '';
+        altInput.value = '';
+        renderCalibration();
+        showCalibrationNote(`Saved: this pose is ${formatAzDeg(azDeg)}, ${formatAltDeg(altDeg)}.`);
+        await refreshServoStatus();
+      } catch (error) {
+        showCalibrationError(`Couldn't save the reference pose: ${error.message}`);
+      }
+    }
+
+    async function homePointer() {
+      try {
+        await request('/api/servo/point', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ az_deg: 0, alt_deg: 0 })
+        });
+        showCalibrationError(null);
+        showCalibrationNote('Pointing at north / horizon — that stops tracking, so check it and pick a target again.');
+      } catch (error) {
+        showCalibrationError(`Couldn't point at north / horizon: ${error.message}`);
+      }
+    }
+
+    async function toggleDirection(key) {
+      if (!calibration) return;
+      const next = { base_dir: calibration.base_dir, alt_dir: calibration.alt_dir };
+      next[key] = next[key] === -1 ? 1 : -1;
+      try {
+        calibration = await request('/api/calibration/directions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(next)
+        });
+        showCalibrationError(null);
+        showCalibrationNote('Direction saved. Point at north / horizon to check it.');
+        renderCalibration();
+      } catch (error) {
+        showCalibrationError(`Couldn't change direction: ${error.message}`);
+      }
+    }
+
+    document.getElementById('cal-offsets-form').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const azOffset = parseFloat(document.getElementById('cal-az-offset').value);
+      const altOffset = parseFloat(document.getElementById('cal-alt-offset').value);
+      if (!Number.isFinite(azOffset) || !Number.isFinite(altOffset)) {
+        showCalibrationError('Trim needs a number for both axes (0 for none).');
+        return;
+      }
+      try {
+        calibration = await request('/api/calibration/offsets', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ az_offset_deg: azOffset, alt_offset_deg: altOffset })
+        });
+        showCalibrationError(null);
+        showCalibrationNote(`Trim saved: azimuth ${azOffset.toFixed(1)}°, altitude ${altOffset.toFixed(1)}°.`);
+        renderCalibration();
+      } catch (error) {
+        showCalibrationError(`Couldn't save trim: ${error.message}`);
+      }
+    });
 
     async function refreshSpacetrackStatus() {
       const el = document.getElementById('spacetrack-status');
@@ -868,15 +1165,71 @@ HTML_PAGE = """<!doctype html>
       }
     });
 
-    refreshStatus();
-    refreshList('presets');
-    refreshList('electron');
-    refreshServoStatus();
-    refreshSpacetrackStatus();
-    setInterval(refreshStatus, 1500);
-    setInterval(refreshServoStatus, 3000);
-    setInterval(() => refreshList('presets'), 5000);
-    setInterval(() => refreshList('electron'), 20000);
+    const TABS = ['track', 'control', 'settings'];
+    // Phones that used the app before Manual and Calibration were merged still
+    // have the old tab stored.
+    const RENAMED_TABS = { manual: 'control', calibrate: 'control' };
+    const TAB_STORAGE_KEY = 'pointer-active-tab';
+    let activeTab = 'track';
+
+    function refreshActiveTab() {
+      // Only the visible tab is polled: resolving a list of a hundred-odd
+      // satellites is not work to do for a panel nobody is looking at.
+      if (activeTab === 'track') {
+        refreshStatus();
+        refreshVisibleLists();
+        return;
+      }
+      if (activeTab === 'control') {
+        refreshServoStatus();
+        refreshCalibration();
+        return;
+      }
+      // Settings carries the e-Paper panel's status, which rides on /api/status.
+      refreshStatus();
+      refreshSpacetrackStatus();
+    }
+
+    function selectTab(tab) {
+      const requested = RENAMED_TABS[tab] || tab;
+      activeTab = TABS.includes(requested) ? requested : 'track';
+      for (const button of document.querySelectorAll('#tabs button')) {
+        button.classList.toggle('active', button.dataset.tab === activeTab);
+      }
+      for (const name of TABS) {
+        document.getElementById(`tab-${name}`).hidden = name !== activeTab;
+      }
+      try {
+        localStorage.setItem(TAB_STORAGE_KEY, activeTab);
+      } catch (error) {
+        // Storage can be unavailable (private browsing); the tab still works.
+      }
+      refreshActiveTab();
+    }
+
+    for (const button of document.querySelectorAll('#tabs button')) {
+      button.onclick = () => selectTab(button.dataset.tab);
+    }
+
+    let storedTab = null;
+    try {
+      storedTab = localStorage.getItem(TAB_STORAGE_KEY);
+    } catch (error) {
+      // As above.
+    }
+    readStoredCollapse();
+    MANAGED_LISTS.forEach(renderCollapse);
+    selectTab(storedTab || 'track');
+
+    function listIsPolled(listId) {
+      return activeTab === 'track' && !collapsedLists[listId];
+    }
+
+    setInterval(() => { if (activeTab === 'track') refreshStatus(); }, 1500);
+    setInterval(() => { if (activeTab === 'settings') refreshStatus(); }, 5000);
+    setInterval(() => { if (activeTab === 'control') refreshServoStatus(); }, 3000);
+    setInterval(() => { if (listIsPolled('presets')) refreshList('presets'); }, 5000);
+    setInterval(() => { if (listIsPolled('electron')) refreshList('electron'); }, 20000);
   </script>
 </body>
 </html>
@@ -1031,6 +1384,22 @@ DEFAULT_LISTS: dict[str, list[dict]] = {
 # this often rather than dying and leaving nothing to look at.
 SERVO_RETRY_SECONDS = 10.0
 
+# What a pointer nobody has calibrated yet assumes: that its encoder zero is
+# north on the horizon. Wrong, but complete, so the servos can be driven — and
+# so calibrated from the web UI's Control tab — on a brand new install. Shared with
+# main.default_pointer_config(), which builds its servo defaults from it.
+UNCALIBRATED_SERVO_REFERENCE = {
+    "base_reference_ticks": 0,
+    "alt_reference_ticks": 0,
+    "base_reference_az_deg": 0.0,
+    "alt_reference_alt_deg": 0.0,
+}
+
+
+def reference_is_assumed(servo_cfg: dict) -> bool:
+    """True while the reference pose is still the untouched default."""
+    return all(servo_cfg.get(key) == value for key, value in UNCALIBRATED_SERVO_REFERENCE.items())
+
 
 class PointerTrackingService:
     def __init__(
@@ -1043,11 +1412,13 @@ class PointerTrackingService:
         preset_store: pathlib.Path,
         disable_servo: bool = False,
         update_seconds: float = 1.0,
+        save_config=None,
     ):
         self.resolver = resolver
         self.observer_cfg = observer_cfg
         self.pointer_factory = pointer_factory
         self.pointer_config = pointer_config
+        self.save_config = save_config
         self.disable_servo = disable_servo
         self.update_seconds = update_seconds
         self.preset_store = preset_store
@@ -1093,7 +1464,8 @@ class PointerTrackingService:
                 or self.pointer_config["servo"].get("alt_reference_ticks") is None
             ):
                 raise RuntimeError(
-                    "Missing servo reference ticks; run --set-reference before enabling web tracking."
+                    "Missing servo reference ticks; the config has no encoder mapping "
+                    "to command against."
                 )
             pointer = self.pointer_factory(self.pointer_config)
             pointer.open()
@@ -1342,6 +1714,91 @@ class PointerTrackingService:
             self._drop_pointer(exc)
             raise
 
+    def _persist_config(self):
+        """Write calibration changes back to the pointer config, if we can.
+
+        Left to the caller that started the server, so this module never has to
+        know where the config lives.
+        """
+        if self.save_config is None:
+            return
+        self.save_config(self.pointer_config)
+
+    def calibration(self) -> dict:
+        servo = self.pointer_config["servo"]
+        return {
+            "base_dir": int(servo.get("base_dir", 1)),
+            "alt_dir": int(servo.get("alt_dir", 1)),
+            "az_offset_deg": float(servo.get("az_offset_deg", 0.0)),
+            "alt_offset_deg": float(servo.get("alt_offset_deg", 0.0)),
+            "base_reference_ticks": servo.get("base_reference_ticks"),
+            "alt_reference_ticks": servo.get("alt_reference_ticks"),
+            "base_reference_az_deg": float(servo.get("base_reference_az_deg", 0.0)),
+            "alt_reference_alt_deg": float(servo.get("alt_reference_alt_deg", 0.0)),
+            "reference_is_assumed": reference_is_assumed(servo),
+            "persisted": self.save_config is not None,
+        }
+
+    def set_reference_pose(self, az_deg: float, alt_deg: float) -> dict:
+        """Map wherever the pointer is aimed right now onto a known az/alt.
+
+        The same operation as `--set-reference`, so the servos have to be
+        attached: it is their present encoder ticks that get pinned.
+        """
+        if self._pointer is None:
+            raise self._no_servo_error()
+        az_deg = float(az_deg)
+        alt_deg = float(alt_deg)
+        try:
+            with self._pointer_lock:
+                base_ticks, alt_ticks = self._pointer.read_present_positions()
+                self._pointer.set_reference(
+                    base_ticks=base_ticks,
+                    alt_ticks=alt_ticks,
+                    base_az_deg=az_deg,
+                    alt_deg=alt_deg,
+                )
+        except Exception as exc:
+            self._drop_pointer(exc)
+            raise
+
+        servo = self.pointer_config["servo"]
+        servo["base_reference_ticks"] = int(base_ticks)
+        servo["alt_reference_ticks"] = int(alt_ticks)
+        servo["base_reference_az_deg"] = az_deg
+        servo["alt_reference_alt_deg"] = alt_deg
+        self._persist_config()
+        return self.calibration()
+
+    def set_rotation_directions(self, base_dir: int, alt_dir: int) -> dict:
+        """Flip either axis that drives away from the target instead of towards it."""
+        directions = {"base_dir": int(base_dir), "alt_dir": int(alt_dir)}
+        for key, value in directions.items():
+            if value not in (-1, 1):
+                raise RuntimeError(f"{key} must be 1 or -1, not {value}.")
+        return self._apply_calibration(directions, lambda pointer: pointer.set_rotation_directions(**directions))
+
+    def set_offsets(self, az_offset_deg: float, alt_offset_deg: float) -> dict:
+        offsets = {"az_offset_deg": float(az_offset_deg), "alt_offset_deg": float(alt_offset_deg)}
+        return self._apply_calibration(offsets, lambda pointer: pointer.set_offsets(**offsets))
+
+    def _apply_calibration(self, servo_updates: dict, apply_to_pointer) -> dict:
+        """Update calibration that is pure config, with or without a servo bus.
+
+        A detached pointer is fine: the config is what the next connection
+        attempt builds from, so the change simply takes effect when it attaches.
+        """
+        self.pointer_config["servo"].update(servo_updates)
+        if self._pointer is not None:
+            try:
+                with self._pointer_lock:
+                    apply_to_pointer(self._pointer)
+            except Exception as exc:
+                self._drop_pointer(exc)
+                raise
+        self._persist_config()
+        return self.calibration()
+
     def manual_point(self, az_deg: float, alt_deg: float) -> dict:
         if self._pointer is None:
             raise self._no_servo_error()
@@ -1476,6 +1933,7 @@ def serve_web_app(
     update_seconds: float,
     preset_store: pathlib.Path,
     display_config: dict | None = None,
+    save_config=None,
 ):
     service = PointerTrackingService(
         resolver=resolver,
@@ -1485,6 +1943,7 @@ def serve_web_app(
         disable_servo=disable_servo,
         update_seconds=update_seconds,
         preset_store=preset_store,
+        save_config=save_config,
     )
     service.start()
 
@@ -1583,6 +2042,10 @@ def serve_web_app(
                     self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
                 return
 
+            if parsed.path == "/api/calibration":
+                self._send_json(service.calibration())
+                return
+
             if parsed.path == "/api/spacetrack/credentials":
                 self._send_json(service.get_spacetrack_status())
                 return
@@ -1635,6 +2098,21 @@ def serve_web_app(
                     payload = self._read_json()
                     command = service.manual_point(payload["az_deg"], payload["alt_deg"])
                     self._send_json({"ok": True, "command": command})
+                    return
+
+                if parsed.path == "/api/calibration/reference":
+                    payload = self._read_json()
+                    self._send_json(service.set_reference_pose(payload["az_deg"], payload["alt_deg"]))
+                    return
+
+                if parsed.path == "/api/calibration/directions":
+                    payload = self._read_json()
+                    self._send_json(service.set_rotation_directions(payload["base_dir"], payload["alt_dir"]))
+                    return
+
+                if parsed.path == "/api/calibration/offsets":
+                    payload = self._read_json()
+                    self._send_json(service.set_offsets(payload["az_offset_deg"], payload["alt_offset_deg"]))
                     return
 
                 if parsed.path == "/api/spacetrack/credentials":

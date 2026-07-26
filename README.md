@@ -34,6 +34,11 @@ python3 main.py --catnr 25544
 ## Persistent calibration config
 Create/update the persistent config by telling the software what the current physical pointing is.
 
+Until you do, the pointer assumes its encoder zero is north on the horizon, so it
+will move on command but point somewhere arbitrary. That assumption is what makes
+it drivable enough to calibrate from the [web UI](#calibration-from-the-web-ui)
+instead of the CLI.
+
 Example: if the pointer is currently due east at horizon:
 ```
 python3 main.py --set-reference --reference-az-deg 90 --reference-alt-deg 0
@@ -95,14 +100,65 @@ Serving pointer control UI at http://0.0.0.0:8765
   From your phone (same network): http://192.168.1.42:8765
 ```
 
-Open that second URL in your phone's browser to search for targets (satellites, planets, stars, constellations, deep-sky objects, spacecraft) and tap **Track** to point at one.
+Open that second URL in your phone's browser. The UI has three tabs:
 
-The UI keeps two target lists, each showing whether every entry is currently above or below the horizon:
+- **Track** — search for targets (satellites, planets, stars, constellations, deep-sky objects, spacecraft), tap **Track** to point at one, and manage your saved lists.
+- **Control** — driving the pointer yourself: a torque toggle and azimuth/altitude
+  sliders (moving either takes over from whatever was being tracked), followed by
+  the calibration controls described below.
+- **Settings** — the e-Paper panel's status and your Space-Track.org credentials.
+
+Only the tab you are looking at is polled, so leaving the phone on Control doesn't
+keep re-resolving a list of a hundred-odd satellites. The tab you were last on is
+remembered.
+
+The Track tab keeps two target lists, each showing whether every entry is currently above or below the horizon:
 
 - **Saved Presets** — your own targets, saved for one-tap recall.
 - **Electron Payloads** — every Rocket Lab Electron payload still in orbit (rocket bodies excluded), built in. Edit it freely; **Reset to default** restores the shipped list.
 
 Either list can be put into **horizon mode**, where the pointer automatically tracks the highest-priority entry that is currently above the horizon, re-selecting as objects rise and set. Reorder entries with ▲/▼ to set that priority. Only one list drives horizon mode at a time.
+
+Both lists collapse with the **Hide** button in their header, which is the quick way
+past the Electron list on a phone; the header then shows the item count. A collapsed
+list is not polled at all, so hiding the Electron list also stops it re-resolving
+every entry every 20 s. Collapsed or not is remembered per list.
+
+### Calibration from the web UI
+
+The lower half of the **Control** tab edits the same `servo` values as the CLI flags
+above and writes them straight back to `pointer_config.json`, so a correction
+survives a restart:
+
+- **Reference pose** — the web equivalent of `--set-reference`. Turn torque off
+  (the toggle under Manual Control at the top of the tab), aim the pointer by
+  hand, type the azimuth and altitude it is actually aimed at
+  (or tap **It's at north / horizon** for 0, 0) and save. The panel shows the
+  live encoder ticks next to the saved reference. **Point at north / horizon**
+  drives back to the reference to check it — that command stops tracking, same
+  as the manual sliders.
+- **Direction of rotation** — flips `base_dir` / `alt_dir` for an axis that
+  swings away from the target instead of towards it. The reference pose is kept,
+  so the pointer stays correct at that pose and moves the other way from it.
+- **Trim** — `az_offset_deg` / `alt_offset_deg`, a constant nudge added to every
+  commanded angle, for a small aiming error that is the same everywhere.
+
+Direction and trim can be set while the servo bus is unreachable; they are read
+back out of the config when it reconnects. Setting a reference pose needs the
+servos attached, because it is their present encoder ticks that get pinned.
+
+An uncalibrated pointer assumes its encoder zero is north on the horizon. That
+assumption is almost certainly wrong, but it is a complete mapping, so the servos
+can be driven — and hence calibrated from the Control tab — on a brand new
+install with no config file at all. Until a pose is saved, Reference Pose leads
+with a "not calibrated yet" banner and `main.py` warns on startup. Both go away the
+moment you set a real reference. The first moves of an uncalibrated pointer go
+somewhere arbitrary, so keep a hand near the power switch, or calibrate first
+with:
+
+```
+python3 main.py --calibrate-north-horizon
+```
 
 ## e-Paper display
 

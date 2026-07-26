@@ -28,7 +28,11 @@ from pointer_display import (
     default_display_config,
     selftest as display_selftest,
 )
-from pointer_web import serve_web_app
+from pointer_web import (
+    UNCALIBRATED_SERVO_REFERENCE,
+    reference_is_assumed,
+    serve_web_app,
+)
 
 
 TEXTURE_URL = "https://svs.gsfc.nasa.gov/vis/a000000/a003100/a003191/frames/2048x1024/background-bluemarble.png"
@@ -194,10 +198,9 @@ def default_pointer_config():
             "alt_max_deg": 90.0,
             "az_offset_deg": 0.0,
             "alt_offset_deg": 0.0,
-            "base_reference_ticks": None,
-            "alt_reference_ticks": None,
-            "base_reference_az_deg": 0.0,
-            "alt_reference_alt_deg": 0.0,
+            # Assumed rather than measured, so a pointer nobody has calibrated
+            # yet can still be driven, and therefore calibrated from the web UI.
+            **UNCALIBRATED_SERVO_REFERENCE,
         },
         "display": default_display_config(),
     }
@@ -213,6 +216,14 @@ def load_pointer_config(path):
         raise RuntimeError(f"Config at {path} is not a JSON object.")
 
     deep_update(config, payload)
+
+    # Configs written before the reference had a default carry explicit nulls,
+    # which would leave the servos undrivable and so uncalibratable from the UI.
+    servo = config["servo"]
+    defaults = default_pointer_config()["servo"]
+    for key in ("base_reference_ticks", "alt_reference_ticks"):
+        if servo.get(key) is None:
+            servo[key] = defaults[key]
     return config
 
 
@@ -396,6 +407,19 @@ class DxlPointerController:
         self.base_reference_az_deg = float(base_az_deg)
         self.alt_reference_alt_deg = float(alt_deg)
 
+    def set_rotation_directions(self, *, base_dir, alt_dir):
+        """Which way each axis turns for an increasing angle.
+
+        Applied in place so calibration can be corrected without dropping the
+        serial port, which would also cycle torque and let the arm sag.
+        """
+        self.base_dir = int(base_dir)
+        self.alt_dir = int(alt_dir)
+
+    def set_offsets(self, *, az_offset_deg, alt_offset_deg):
+        self.az_offset_deg = float(az_offset_deg)
+        self.alt_offset_deg = float(alt_offset_deg)
+
     def point(self, az_deg, alt_deg):
         if self.base_reference_ticks is None or self.alt_reference_ticks is None:
             raise RuntimeError("Missing reference ticks; run --set-reference first.")
@@ -497,6 +521,22 @@ def build_pointer_controller(config):
         alt_reference_ticks=servo.get("alt_reference_ticks"),
         base_reference_az_deg=servo.get("base_reference_az_deg", 0.0),
         alt_reference_alt_deg=servo.get("alt_reference_alt_deg", 0.0),
+    )
+
+
+def warn_if_reference_is_assumed(config_path, servo_cfg):
+    """An uncalibrated pointer moves on command; say where it is really going.
+
+    Not fatal, because an assumed reference is what makes a fresh pointer
+    drivable — and therefore calibratable from the web UI — at all.
+    """
+    if not reference_is_assumed(servo_cfg):
+        return
+    print(
+        f"Warning: {config_path} still assumes encoder zero is north/horizon, so the "
+        "pointer will move but aim somewhere arbitrary. Run --calibrate-north-horizon, "
+        "or use the web UI's Control tab.",
+        file=sys.stderr,
     )
 
 
@@ -761,6 +801,8 @@ def main():
             if args.preset_store
             else resolver.cache_dir / "presets.json"
         )
+        if not args.disable_servo:
+            warn_if_reference_is_assumed(config_path, servo_cfg)
         try:
             serve_web_app(
                 resolver=resolver,
@@ -773,6 +815,7 @@ def main():
                 update_seconds=args.update_seconds,
                 preset_store=preset_store,
                 display_config=display_cfg,
+                save_config=lambda updated: save_pointer_config(config_path, updated),
             )
             return 0
         except Exception as exc:
@@ -865,6 +908,7 @@ def main():
             print("Cannot use point mode with --disable-servo.", file=sys.stderr)
             return 2
 
+        warn_if_reference_is_assumed(config_path, servo_cfg)
         try:
             pointer = build_pointer_controller(config)
             pointer.open()
@@ -895,13 +939,7 @@ def main():
         return 1
 
     if not args.disable_servo:
-        if servo_cfg.get("base_reference_ticks") is None or servo_cfg.get("alt_reference_ticks") is None:
-            print(
-                f"Missing reference ticks in {config_path}. "
-                "Run --set-reference with a known az/alt first.",
-                file=sys.stderr,
-            )
-            return 2
+        warn_if_reference_is_assumed(config_path, servo_cfg)
         try:
             pointer = build_pointer_controller(config)
             pointer.open()
