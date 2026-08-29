@@ -427,24 +427,24 @@ class DxlPointerController:
         az_raw = normalize_degrees_360(float(az_deg) + self.az_offset_deg)
         az_cmd_deg, az_clamped = clamp_azimuth(az_raw, self.az_min_deg, self.az_max_deg)
 
-        # Base runs in Extended Position Control Mode (multi-turn), so the goal tick
-        # isn't confined to a single revolution. Pick whichever whole-revolution
-        # offset of the target azimuth lands closest to where the servo currently
-        # is, so a command never takes the long way around just because the target
-        # azimuth's "canonical" tick sits on the far side of the encoder's raw
+        # Both axes run in Extended Position Control Mode (multi-turn), so a goal
+        # tick isn't confined to a single revolution. Pick whichever
+        # whole-revolution offset of the target lands closest to where the servo
+        # currently is, so a command never takes the long way around just because
+        # the target's "canonical" tick sits on the far side of the encoder's raw
         # tick-0 wrap point from the reference.
+        present_base_ticks, present_alt_ticks = self.read_present_positions()
+
         az_delta_deg = wrap_degrees_180(az_cmd_deg - self.base_reference_az_deg)
         canonical_base_goal = self.base_reference_ticks + self.base_dir * az_delta_deg * self.ticks_per_deg
-        ticks_per_rev = self.ticks_per_deg * 360.0
-        present_base_ticks = self._read4(self.base_id, ADDR_PRESENT_POSITION, signed=True)
-        revs = round((present_base_ticks - canonical_base_goal) / ticks_per_rev)
-        base_goal = int(round(canonical_base_goal + revs * ticks_per_rev))
+        base_goal = self._nearest_revolution_goal(canonical_base_goal, present_base_ticks)
 
         alt_raw = float(alt_deg) + self.alt_offset_deg
         alt_cmd_deg = clamp(alt_raw, self.alt_min_deg, self.alt_max_deg)
         alt_clamped = abs(alt_cmd_deg - alt_raw) > 1e-9
         alt_delta_deg = alt_cmd_deg - self.alt_reference_alt_deg
-        alt_goal = int(round(self.alt_reference_ticks + self.alt_dir * alt_delta_deg * self.ticks_per_deg))
+        canonical_alt_goal = self.alt_reference_ticks + self.alt_dir * alt_delta_deg * self.ticks_per_deg
+        alt_goal = self._nearest_revolution_goal(canonical_alt_goal, present_alt_ticks)
 
         self._write4(self.base_id, ADDR_GOAL_POSITION, base_goal & 0xFFFFFFFF)
         self._write4(self.alt_id, ADDR_GOAL_POSITION, alt_goal & 0xFFFFFFFF)
@@ -460,13 +460,30 @@ class DxlPointerController:
             "alt_goal": alt_goal,
         }
 
+    def _nearest_revolution_goal(self, canonical_goal, present_ticks):
+        """Shift a goal by whole revolutions to keep it near the current pose.
+
+        The multi-turn count restarts at power-on, so the ticks a pose reads now
+        can sit a whole revolution away from the ticks calibration recorded for
+        it. Commanding the canonical tick then sends the axis a full turn to
+        reach a pose it is already at.
+        """
+        ticks_per_rev = self.ticks_per_deg * 360.0
+        revs = round((present_ticks - canonical_goal) / ticks_per_rev)
+        return int(round(canonical_goal + revs * ticks_per_rev))
+
     def _base_ticks_to_az_deg(self, ticks):
         delta_deg = self.base_dir * (ticks - self.base_reference_ticks) / self.ticks_per_deg
         az_raw = normalize_degrees_360(self.base_reference_az_deg + delta_deg)
         return az_raw - self.az_offset_deg
 
     def _alt_ticks_to_alt_deg(self, ticks):
-        delta_deg = self.alt_dir * (ticks - self.alt_reference_ticks) / self.ticks_per_deg
+        # Wrapped for the same reason point() picks the nearest revolution: after
+        # a power cycle the ticks for a pose can read a whole turn from the
+        # reference, and the altitude axis only ever travels a fraction of a turn.
+        delta_deg = wrap_degrees_180(
+            self.alt_dir * (ticks - self.alt_reference_ticks) / self.ticks_per_deg
+        )
         return self.alt_reference_alt_deg + delta_deg - self.alt_offset_deg
 
     def read_status(self):
