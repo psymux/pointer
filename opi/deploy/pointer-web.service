@@ -5,8 +5,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/home/sy/pointer
-ExecStart=/home/sy/pointer/.venv/bin/python /home/sy/pointer/main.py --serve
+WorkingDirectory=/home/sy/pointer/opi
+ExecStart=/home/sy/pointer/.venv/bin/python /home/sy/pointer/opi/main.py --serve
 Restart=on-failure
 RestartSec=5
 
