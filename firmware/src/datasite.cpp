@@ -1,5 +1,7 @@
 #include "datasite.h"
 
+#include <LittleFS.h>
+
 #include <mutex>
 
 #include "config.h"
@@ -121,11 +123,71 @@ void fetchTest(int n) {
   }
 }
 
+// The last manifest check, kept on flash: after a reboot the pointer uses
+// the saved manifest and waits out the rest of the hour (or of the 5 minutes
+// after a failure) rather than fetching again on every boot.
+namespace {
+
+const char *SAVED_PATH = "/net/manifest.json";
+
+void saveCheck(bool ok) {  // with mu held
+  JsonDocument doc;
+  doc["checked_unix"] = (uint32_t)time(nullptr);
+  doc["ok"] = ok;
+  doc["url"] = config.data_url;
+  if (have_manifest) {
+    doc["generated_unix"] = generated_unix;
+    doc["tle_updated_unix"] = tle_updated_unix;
+    doc["spacecraft_count"] = spacecraft_count;
+    doc["spacecraft_ok"] = spacecraft_ok;
+  }
+  if (!LittleFS.exists("/net")) LittleFS.mkdir("/net");
+  File f = LittleFS.open(SAVED_PATH, "w");
+  if (!f) return;
+  serializeJson(doc, f);
+  f.close();
+}
+
+void loadCheck() {  // with mu held; once, at the first poll
+  File f = LittleFS.open(SAVED_PATH, "r");
+  if (!f) return;
+  JsonDocument doc;
+  bool bad = deserializeJson(doc, f) || doc["url"].as<String>() != config.data_url;
+  f.close();
+  if (bad) return;
+  if (doc["tle_updated_unix"].is<uint32_t>()) {
+    generated_unix = doc["generated_unix"] | 0;
+    tle_updated_unix = doc["tle_updated_unix"] | 0;
+    spacecraft_count = doc["spacecraft_count"] | 0;
+    spacecraft_ok = doc["spacecraft_ok"] | 0;
+    have_manifest = true;
+  }
+  uint32_t checked = doc["checked_unix"] | 0, now = time(nullptr);
+  bool ok = doc["ok"] | false;
+  uint32_t wait_s = (ok ? POLL_MS : RETRY_MS) / 1000;
+  if (checked && now >= checked && now - checked < wait_s) {
+    // Pretend the check happened at that time, in millis(): the next poll
+    // is due when it would have been without the reboot.
+    last_poll_ms = millis() - (now - checked) * 1000;
+    polled_once = true;
+    last_ok = ok;
+    Serial.printf("data site: manifest checked %lu s ago, before the restart; next check in %lu s\n",
+                  (unsigned long)(now - checked), (unsigned long)(wait_s - (now - checked)));
+  }
+}
+
+}  // namespace
+
 bool poll() {
-  if (!enabled() || !net::online()) return false;
+  if (!enabled() || !net::online() || !net::timeValid()) return false;
   uint32_t now = millis();
   {
     Lock l(mu);
+    static bool loaded = false;
+    if (!loaded) {
+      loaded = true;
+      loadCheck();
+    }
     if (polled_once && now - last_poll_ms < (last_ok ? POLL_MS : RETRY_MS)) return false;
     last_poll_ms = now;
     polled_once = true;
@@ -136,6 +198,7 @@ bool poll() {
     Lock l(mu);
     last_ok = ok;
     error = ok ? "" : err;
+    saveCheck(ok);
   }
   if (ok) Serial.printf("data site: TLEs from %lu, %lu/%lu spacecraft with ephemerides\n",
                         (unsigned long)tle_updated_unix, (unsigned long)spacecraft_ok, (unsigned long)spacecraft_count);

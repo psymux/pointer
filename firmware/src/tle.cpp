@@ -280,6 +280,10 @@ static bool fetchCatnr(const String &catnr, Tle &out, String &err, const std::ve
       err = "no current TLE for " + catnr + " (not on the data site)";
       return false;
     }
+    if (!datasite::shouldFallBack(e)) {
+      err = e;
+      return false;
+    }
     Serial.printf("tle: %s: data site: %s; trying Celestrak\n", catnr.c_str(), e.c_str());
   }
   if (recentlyFailed(catnr)) {
@@ -291,7 +295,7 @@ static bool fetchCatnr(const String &catnr, Tle &out, String &err, const std::ve
   auto found = code == 200 ? parse(body) : std::vector<Tle>();
   if (found.empty()) {
     if (code == 200) err = "no TLE found for catalog number " + catnr;
-    markFailed(catnr);
+    if (code != net::RATE_LIMITED) markFailed(catnr);  // not asked: nothing learnt about catnr
     return false;
   }
   out = found[0];

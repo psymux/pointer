@@ -4,10 +4,13 @@
 #include <WebServer.h>
 #include <WiFi.h>
 
+#include <new>
+
 #include "config.h"
 #include "display.h"
 #include "datasite.h"
 #include "net.h"
+#include "ratelimit.h"
 #include "pointer.h"
 #include "servos.h"
 #include "tracker.h"
@@ -451,6 +454,7 @@ static void handleSettings() {
   sys["build"] = __DATE__ " " __TIME__;
   sys["display"] = display::panelName();
   datasite::statusJson(doc["data_site"].to<JsonObject>());
+  ratelimit::statusJson(doc["requests"].to<JsonObject>());
   sendJson(200, doc);
 }
 
@@ -543,8 +547,24 @@ static void route() {
   sendError(404, "Unknown API path " + path);
 }
 
+// Out of memory in a handler (e.g. while the background task is busy too)
+// fails that request instead of rebooting the board. Locks are RAII, so
+// they're released as the exception unwinds.
+static void routeSafely() {
+  try {
+    route();
+  } catch (const std::bad_alloc &) {
+    Serial.printf("web: out of memory handling %s (%lu bytes free)\n", server.uri().c_str(),
+                  (unsigned long)ESP.getFreeHeap());
+    try {
+      sendError(503, "The pointer ran short of memory; try again in a moment.");
+    } catch (const std::bad_alloc &) {
+    }
+  }
+}
+
 void begin() {
-  server.onNotFound(route);
+  server.onNotFound(routeSafely);
   server.begin();
 }
 

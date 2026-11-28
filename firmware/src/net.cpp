@@ -11,6 +11,7 @@
 #include <mutex>
 
 #include "config.h"
+#include "ratelimit.h"
 
 namespace net {
 
@@ -141,8 +142,24 @@ static std::recursive_mutex request_mu;
 // refresh can't keep a search waiting for tens of seconds.
 static TaskHandle_t background_task = nullptr;
 static std::atomic<int> foreground_waiting{0};
+// Requests from other tasks waiting or running: the background task holds
+// off its own heavy work meanwhile (foregroundBusy()), as a TLS session
+// takes ~70 KB and the two together ran the heap out.
+static std::atomic<int> foreground_active{0};
 
 void markBackgroundTask() { background_task = xTaskGetCurrentTaskHandle(); }
+bool foregroundBusy() { return foreground_active.load() > 0; }
+
+// "https://celestrak.org/NORAD/..." -> "celestrak.org"
+static String hostOf(const String &url) {
+  int start = url.indexOf("://");
+  start = start < 0 ? 0 : start + 3;
+  int end = start;
+  while (end < (int)url.length() && url[end] != '/' && url[end] != ':' && url[end] != '?') end++;
+  String host = url.substring(start, end);
+  host.toLowerCase();
+  return host;
+}
 
 static int withGet(const String &url, const char *root_ca, uint32_t timeout_ms, String &err,
                    const std::function<int(HTTPClient &, WiFiClient *)> &read) {
@@ -152,6 +169,11 @@ static int withGet(const String &url, const char *root_ca, uint32_t timeout_ms, 
   }
   uint32_t t_start = millis();
   bool background = background_task && xTaskGetCurrentTaskHandle() == background_task;
+  struct Active {
+    bool on;
+    explicit Active(bool fg) : on(fg) { if (on) foreground_active++; }
+    ~Active() { if (on) foreground_active--; }
+  } active(!background);
   if (background)
     while (foreground_waiting.load() > 0) vTaskDelay(pdMS_TO_TICKS(50));
   else
@@ -159,6 +181,8 @@ static int withGet(const String &url, const char *root_ca, uint32_t timeout_ms, 
   request_mu.lock();
   if (!background) foreground_waiting--;
   std::lock_guard<std::recursive_mutex> one_at_a_time(request_mu, std::adopt_lock);
+  // Every request is logged against its host's limit, which survives reboots.
+  if (!ratelimit::allow(hostOf(url), err)) return RATE_LIMITED;
   uint32_t t_locked = millis(), t_headers = 0;
   // Slow requests are worth knowing about: say where the time went.
   struct SlowLog {
@@ -205,6 +229,7 @@ static int withGet(const String &url, const char *root_ca, uint32_t timeout_ms, 
       http.end();
       if (tls_error && attempt == 0) {
         delay(300);
+        if (!ratelimit::allow(hostOf(url), err)) return RATE_LIMITED;  // the retry counts too
         continue;
       }
       return code;

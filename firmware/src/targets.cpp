@@ -350,6 +350,10 @@ void searchSpacecraft(const String &query, int limit, std::vector<TargetMatch> &
       }
       return;
     }
+    if (!datasite::shouldFallBack(e)) {
+      err = e;
+      return;
+    }
     Serial.printf("search: data site: %s; trying Horizons\n", e.c_str());
   }
   searchSpacecraftDirect(query, limit, out, err);
@@ -435,6 +439,10 @@ void searchSatellites(const String &query, int limit, std::vector<TargetMatch> &
             },
             se);
       }
+      return;
+    }
+    if (!datasite::shouldFallBack(e)) {
+      err = e;
       return;
     }
     Serial.printf("search: data site: %s; trying Celestrak\n", e.c_str());
@@ -540,6 +548,10 @@ std::shared_ptr<Target> resolveSatellite(const TargetSpec &spec, bool allow_netw
       if (!tle::get(pick->catnr, t, err)) return nullptr;
       return std::make_shared<SatelliteTarget>(t);
     }
+    if (!datasite::shouldFallBack(e)) {
+      err = e;
+      return nullptr;
+    }
     Serial.printf("resolve: data site: %s; trying Celestrak\n", e.c_str());
   }
   auto found = tle::searchName(spec.query, err);
@@ -614,6 +626,10 @@ std::shared_ptr<Target> resolveSpacecraft(const TargetSpec &spec, String &err) {
       String fe;
       String note = datasite::findSpacecraft(id, s, fe) ? spacecraftNote(s.ephem) : String();
       err = name + ": " + (note.length() ? note : String("no current ephemeris."));
+      return nullptr;
+    }
+    if (!datasite::shouldFallBack(e)) {
+      err = e;
       return nullptr;
     }
     Serial.printf("spacecraft: data site: %s; trying Horizons\n", e.c_str());

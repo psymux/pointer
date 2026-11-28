@@ -17,6 +17,8 @@
 //   pos T KIND QUERY    print az/alt of a target at unix time T (or "now"),
 //                       e.g. "pos now solar-system mars", "pos 1764300000 star Sirius"
 //   data                data site status (URL, freshness, last error)
+//   hosts               request log per host: last request, count this hour
+//                       against its limit (see ratelimit.h)
 //   fetchtest [N]       fetch the data site's manifest N times, pinned and
 //                       unchecked, and report failures and times
 //   time                show the clock
@@ -30,6 +32,7 @@
 #include "datasite.h"
 #include "display.h"
 #include "net.h"
+#include "ratelimit.h"
 #include "servos.h"
 #include "targets.h"
 #include "tracker.h"
@@ -133,6 +136,8 @@ static void handleCommand(String cmd) {
   } else if (cmd.startsWith("fetchtest")) {
     int n = cmd.length() > 10 ? cmd.substring(10).toInt() : 10;
     datasite::fetchTest(n > 0 ? n : 10);
+  } else if (cmd == "hosts") {
+    ratelimit::print();
   } else if (cmd == "data") {
     JsonDocument doc;
     datasite::statusJson(doc.to<JsonObject>());

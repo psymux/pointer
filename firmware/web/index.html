@@ -1220,6 +1220,8 @@
           ['Display', s.system.display],
           ['Firmware', s.system.build],
           ['Satellite data', dataSiteText(s.data_site)],
+          ['Requests this hour', Object.entries(s.requests || {})
+            .map(([host, r]) => `${host} ${r.this_hour}/${r.per_hour}`).join(', ') || 'none yet'],
         ]);
       } catch (error) {
         showBanner('observer-error', error.message);

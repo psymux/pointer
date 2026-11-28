@@ -4,6 +4,7 @@
 #include <LittleFS.h>
 
 #include <map>
+#include <new>
 
 #include "catalog.h"
 #include "datasite.h"
@@ -473,8 +474,20 @@ static void serviceNetwork() {
 static void netTask(void *) {
   net::markBackgroundTask();  // its fetches give way to web requests
   for (;;) {
-    serviceNetwork();
     vTaskDelay(pdMS_TO_TICKS(500));
+    // While a web request is fetching, hold off: its TLS session and this
+    // task's work (horizon picks over a 128-item list, its own fetches)
+    // together ran the heap out.
+    if (net::foregroundBusy()) continue;
+    try {
+      serviceNetwork();
+    } catch (const std::bad_alloc &) {
+      // Out of memory is transient here (a web request's TLS session):
+      // skip this round rather than reboot.
+      Serial.printf("tracker: out of memory in the fetch task (%lu bytes free), skipping a round\n",
+                    (unsigned long)ESP.getFreeHeap());
+      vTaskDelay(pdMS_TO_TICKS(2000));
+    }
   }
 }
 

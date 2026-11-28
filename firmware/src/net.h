@@ -24,9 +24,13 @@ int rssi();
 // Save new credentials and reconnect (also leaves AP mode if it works).
 void setCredentials(const String &ssid, const String &password);
 
+// Returned (with err "rate limit: ...") when the host is over its request
+// limit (see ratelimit.h); nothing was sent.
+constexpr int RATE_LIMITED = -100;
+
 // HTTPS GET. onLine is called for each line of the body (without CR/LF);
 // return false from it to stop early. Returns the HTTP status (or a
-// negative HTTPClient error) and fills err on failure. With root_ca (PEM,
+// negative HTTPClient error, or RATE_LIMITED) and fills err on failure. With root_ca (PEM,
 // one or more certificates) the server's chain must verify against it;
 // without, the certificate isn't checked.
 int getLines(const String &url, const std::function<bool(const String &)> &onLine, String &err,
@@ -43,5 +47,7 @@ String urlEncode(const String &s);
 // queued requests from other tasks (web handlers). One request runs at a
 // time either way.
 void markBackgroundTask();
+// A request from another task (a web handler) is waiting or running.
+bool foregroundBusy();
 
 }  // namespace net
