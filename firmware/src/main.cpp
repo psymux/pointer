@@ -16,6 +16,7 @@
 //   wifi SSID PASSWORD  save Wi-Fi credentials and join (PASSWORD may be empty)
 //   pos T KIND QUERY    print az/alt of a target at unix time T (or "now"),
 //                       e.g. "pos now solar-system mars", "pos 1764300000 star Sirius"
+//   data                data site status (URL, freshness, last error)
 //   time                show the clock
 //   reboot              restart the board
 
@@ -24,6 +25,7 @@
 
 #include "board.h"
 #include "config.h"
+#include "datasite.h"
 #include "display.h"
 #include "net.h"
 #include "servos.h"
@@ -126,6 +128,11 @@ static void handleCommand(String cmd) {
     Serial.println("rebooting");
     Serial.flush();
     ESP.restart();
+  } else if (cmd == "data") {
+    JsonDocument doc;
+    datasite::statusJson(doc.to<JsonObject>());
+    serializeJson(doc, Serial);
+    Serial.println();
   } else if (cmd == "time") {
     time_t t = time(nullptr);
     Serial.printf("time: %s (%s)\n", net::timeValid() ? "set" : "NOT set", ctime(&t));

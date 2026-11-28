@@ -43,6 +43,7 @@ bool loadConfig() {
   config.wifi_password = doc["wifi"]["password"] | "";
   config.hostname = doc["hostname"] | config.hostname.c_str();
   config.display_rotation = doc["display"]["rotation"] | config.display_rotation;
+  if (doc["data"]["url"].is<const char *>()) config.data_url = doc["data"]["url"].as<const char *>();
   return true;
 }
 
@@ -72,6 +73,7 @@ bool saveConfig() {
   doc["wifi"]["password"] = config.wifi_password;
   doc["hostname"] = config.hostname;
   doc["display"]["rotation"] = config.display_rotation;
+  doc["data"]["url"] = config.data_url;
 
   // Write a temp file then rename, so a reset mid-write can't lose the config.
   File f = LittleFS.open("/config.tmp", "w");

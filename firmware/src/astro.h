@@ -42,6 +42,10 @@ enum class Body : uint8_t { Sun, Moon, Mercury, Venus, Mars, Jupiter, Saturn, Ur
 // Topocentric matters for the Moon (parallax up to ~1 deg).
 Equatorial bodyPosition(Body body, const Observer &obs, double jd);
 
+// Geocentric RA/Dec of date and distance (AU) to topocentric for obs:
+// subtracts the observer's position. Matters only for nearby objects.
+Equatorial topocentric(const Equatorial &geocentric, const Observer &obs, double jd);
+
 double wrap360(double deg);
 double wrap180(double deg);
 

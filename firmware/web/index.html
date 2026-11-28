@@ -1193,6 +1193,15 @@
     async function refreshSettings() {
       try {
         const s = await request('/api/settings');
+        function dataSiteText(d) {
+          if (!d || !d.url) return 'Celestrak and JPL Horizons directly';
+          if (!d.tle_updated_unix) return d.error ? `Data site unreachable (${d.error}); using Celestrak and Horizons` : 'Data site: not checked yet';
+          const hours = Math.max(0, (s.time.unix - d.tle_updated_unix) / 3600);
+          const age = hours < 1 ? 'under an hour' : `${hours.toFixed(1)} h`;
+          return d.fresh
+            ? `Data site, TLEs ${age} old, ${d.spacecraft_with_ephemeris} spacecraft`
+            : `Data site is ${age} old; using Celestrak and Horizons`;
+        }
         setIfIdle('obs-lat', s.observer.lat);
         setIfIdle('obs-lon', s.observer.lon);
         setIfIdle('obs-elev', s.observer.elevation_m);
@@ -1210,6 +1219,7 @@
           ['Free memory', `${Math.round(s.system.free_heap / 1024)} KB (low ${Math.round(s.system.min_free_heap / 1024)} KB)`],
           ['Display', s.system.display],
           ['Firmware', s.system.build],
+          ['Satellite data', dataSiteText(s.data_site)],
         ]);
       } catch (error) {
         showBanner('observer-error', error.message);

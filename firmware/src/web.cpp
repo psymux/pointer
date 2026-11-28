@@ -6,6 +6,7 @@
 
 #include "config.h"
 #include "display.h"
+#include "datasite.h"
 #include "net.h"
 #include "pointer.h"
 #include "servos.h"
@@ -128,7 +129,7 @@ static void handleSearch() {
     if (m.spec.identifier.length()) o["identifier"] = m.spec.identifier; else o["identifier"] = nullptr;
     o["source"] = m.spec.source;
     if (m.description.length()) o["description"] = m.description; else o["description"] = nullptr;
-    o["launch_date"] = nullptr;
+    if (m.launch_date.length()) o["launch_date"] = m.launch_date; else o["launch_date"] = nullptr;
     if (m.has_state) m.state.toJson(o["state"].to<JsonObject>());
     else if (m.state_error.length()) o["state_error"] = m.state_error;
   }
@@ -431,6 +432,7 @@ static void handleSettings() {
   sys["uptime_s"] = millis() / 1000;
   sys["build"] = __DATE__ " " __TIME__;
   sys["display"] = display::panelName();
+  datasite::statusJson(doc["data_site"].to<JsonObject>());
   sendJson(200, doc);
 }
 

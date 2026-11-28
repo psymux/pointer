@@ -125,16 +125,18 @@ String urlEncode(const String &s) {
   return out;
 }
 
-int getLines(const String &url, const std::function<bool(const String &)> &onLine, String &err,
-             uint32_t timeout_ms) {
+// GET url and, on a 200, hand the open connection to read(), which returns
+// the status to report. Everything else (no network, TLS failure, non-200)
+// returns before read() with err set.
+static int withGet(const String &url, const char *root_ca, uint32_t timeout_ms, String &err,
+                   const std::function<int(HTTPClient &, WiFiClient *)> &read) {
   if (!online()) {
     err = "no internet connection";
     return -1;
   }
   WiFiClientSecure client;
-  // Only public, non-secret data is fetched (TLEs, ephemerides), so the
-  // server certificate isn't checked.
-  client.setInsecure();
+  if (root_ca) client.setCACert(root_ca);
+  else client.setInsecure();  // public, non-secret data only (TLEs, ephemerides)
   HTTPClient http;
   http.useHTTP10(true);  // no chunked encoding, so the body can be read as lines
   http.setTimeout(timeout_ms);
@@ -147,38 +149,65 @@ int getLines(const String &url, const std::function<bool(const String &)> &onLin
   int code = http.GET();
   if (code != HTTP_CODE_OK) {
     err = code > 0 ? "HTTP " + String(code) : http.errorToString(code);
+    // A refused certificate shows up only as a failed connection; say so.
+    char buf[96];
+    if (code < 0 && root_ca && client.lastError(buf, sizeof buf)) err += String(" (TLS: ") + buf + ")";
     http.end();
     return code;
   }
-  WiFiClient *stream = http.getStreamPtr();
-  String line;
-  uint32_t last_data = millis();
-  while (http.connected() || stream->available()) {
-    if (!stream->available()) {
-      if (millis() - last_data > timeout_ms) {
-        err = "timed out reading reply";
-        http.end();
-        return -1;
-      }
-      delay(2);
-      continue;
-    }
-    last_data = millis();
-    int c = stream->read();
-    if (c == '\n') {
-      if (line.endsWith("\r")) line.remove(line.length() - 1);
-      if (!onLine(line)) break;
-      line = "";
-    } else if (line.length() < 2048) {
-      line += (char)c;
-    }
-  }
-  if (line.length()) onLine(line);
+  code = read(http, http.getStreamPtr());
   http.end();
   return code;
 }
 
-int getText(const String &url, String &body, String &err, size_t max_bytes, uint32_t timeout_ms) {
+int getLines(const String &url, const std::function<bool(const String &)> &onLine, String &err,
+             uint32_t timeout_ms, const char *root_ca) {
+  return withGet(url, root_ca, timeout_ms, err, [&](HTTPClient &http, WiFiClient *stream) {
+    String line;
+    bool stopped = false;
+    uint32_t last_data = millis();
+    while (http.connected() || stream->available()) {
+      if (!stream->available()) {
+        if (millis() - last_data > timeout_ms) {
+          err = "timed out reading reply";
+          return -1;
+        }
+        delay(2);
+        continue;
+      }
+      last_data = millis();
+      int c = stream->read();
+      if (c == '\n') {
+        if (line.endsWith("\r")) line.remove(line.length() - 1);
+        if (!onLine(line)) {
+          stopped = true;
+          break;
+        }
+        line = "";
+      } else if (line.length() < 2048) {
+        line += (char)c;
+      }
+    }
+    if (!stopped && line.length()) onLine(line);
+    return (int)HTTP_CODE_OK;
+  });
+}
+
+int getJson(const String &url, JsonDocument &doc, const JsonDocument *filter, String &err, uint32_t timeout_ms,
+            const char *root_ca) {
+  return withGet(url, root_ca, timeout_ms, err, [&](HTTPClient &, WiFiClient *stream) {
+    DeserializationError e = filter ? deserializeJson(doc, *stream, DeserializationOption::Filter(*filter))
+                                    : deserializeJson(doc, *stream);
+    if (e) {
+      err = String("JSON: ") + e.c_str();
+      return -1;
+    }
+    return (int)HTTP_CODE_OK;
+  });
+}
+
+int getText(const String &url, String &body, String &err, size_t max_bytes, uint32_t timeout_ms,
+            const char *root_ca) {
   body = "";
   return getLines(
       url,
@@ -187,7 +216,7 @@ int getText(const String &url, String &body, String &err, size_t max_bytes, uint
         body += '\n';
         return body.length() < max_bytes;
       },
-      err, timeout_ms);
+      err, timeout_ms, root_ca);
 }
 
 }  // namespace net

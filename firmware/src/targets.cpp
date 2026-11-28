@@ -7,6 +7,7 @@
 
 #include "catalog.h"
 #include "config.h"
+#include "datasite.h"
 #include "net.h"
 #include "tle.h"
 
@@ -159,15 +160,19 @@ struct EphemSample {
   float az, alt, ra, dec, dist_au;
 };
 
-// Horizons ephemeris for our site, sampled every 5 minutes over a 24 h window
-// (as opi does) and interpolated.
+// Interpolated spacecraft ephemeris, from one of two sources:
+// - the data site (geocentric): J2000 RA/Dec and distance, which stateAt
+//   precesses to date and moves to our site (parallax), then turns to az/alt;
+// - Horizons directly (topocentric): az/alt for our site, every 5 minutes
+//   over 24 h, as opi does. Used when the data site can't be.
 class SpacecraftTarget : public Target {
  public:
   String spkid;
+  bool geocentric = false;
   std::vector<EphemSample> samples;
-  bool stateAt(double unix, const astro::Observer &, TargetState &out, String &err) override {
+  bool stateAt(double unix, const astro::Observer &obs, TargetState &out, String &err) override {
     if (samples.size() < 2 || unix < samples.front().unix || unix > samples.back().unix) {
-      err = "Horizons ephemeris doesn't cover now; refreshing";
+      err = "The ephemeris doesn't cover now; refreshing";
       return false;
     }
     size_t i = 1;
@@ -177,11 +182,27 @@ class SpacecraftTarget : public Target {
     auto lerp = [&](float x, float y) { return x + (y - x) * f; };
     out.kind = kind;
     out.display_name = display_name;
-    out.az_deg = astro::wrap360(a.az + astro::wrap180(b.az - a.az) * f);
-    out.alt_deg = lerp(a.alt, b.alt);
-    out.ra_deg = astro::wrap360(a.ra + astro::wrap180(b.ra - a.ra) * f);
-    out.dec_deg = lerp(a.dec, b.dec);
-    out.distance = lerp(a.dist_au, b.dist_au);
+    double ra = astro::wrap360(a.ra + astro::wrap180(b.ra - a.ra) * f);
+    double dec = lerp(a.dec, b.dec);
+    double dist = lerp(a.dist_au, b.dist_au);
+    if (geocentric) {
+      double jd = astro::julianDate(unix);
+      astro::Equatorial eq = astro::precessFromJ2000(ra, dec, jd);
+      eq.distance = dist;
+      eq = astro::topocentric(eq, obs, jd);
+      astro::Horizontal h = astro::toHorizontal(eq, obs, jd);
+      out.az_deg = h.az_deg;
+      out.alt_deg = h.alt_deg;
+      out.ra_deg = eq.ra_deg;
+      out.dec_deg = eq.dec_deg;
+      out.distance = eq.distance;
+    } else {
+      out.az_deg = astro::wrap360(a.az + astro::wrap180(b.az - a.az) * f);
+      out.alt_deg = lerp(a.alt, b.alt);
+      out.ra_deg = ra;
+      out.dec_deg = dec;
+      out.distance = dist;
+    }
     out.distance_unit = "AU";
     out.is_visible = out.alt_deg > 0;
     return true;
@@ -298,8 +319,36 @@ void searchDsos(const String &needle, int limit, std::vector<TargetMatch> &out) 
       out);
 }
 
-// horizons_lookup.api returns JSON: {"result": [{"name", "spkid", "pdes", ...}]}
+String spacecraftNote(datasite::Ephem e) {
+  switch (e) {
+    case datasite::Ephem::None: return "No current ephemeris (mission over, or not launched).";
+    case datasite::Ephem::EarthOrbit: return "In Earth orbit: search for it as a satellite.";
+    case datasite::Ephem::Unknown: return "No ephemeris on the data site yet.";
+    default: return "";
+  }
+}
+
+void searchSpacecraftDirect(const String &query, int limit, std::vector<TargetMatch> &out, String &err);
+
 void searchSpacecraft(const String &query, int limit, std::vector<TargetMatch> &out, String &err) {
+  if (datasite::fresh()) {
+    std::vector<datasite::SpacecraftEntry> found;
+    String e;
+    if (datasite::searchSpacecraft(query, limit, found, e)) {
+      for (auto &s : found) {
+        String note = spacecraftNote(s.ephem);
+        out.push_back(makeMatch("spacecraft", s.name, s.name, s.id, "data-site",
+                                note.length() ? note : s.designation));
+      }
+      return;
+    }
+    Serial.printf("search: data site: %s; trying Horizons\n", e.c_str());
+  }
+  searchSpacecraftDirect(query, limit, out, err);
+}
+
+// horizons_lookup.api returns JSON: {"result": [{"name", "spkid", "pdes", ...}]}
+void searchSpacecraftDirect(const String &query, int limit, std::vector<TargetMatch> &out, String &err) {
   String body, e;
   int code = net::getText(String(HORIZONS_LOOKUP) + "?format=json&group=sct&sstr=" + net::urlEncode(query), body, e,
                           16384);
@@ -348,6 +397,41 @@ void searchSatellites(const String &query, int limit, std::vector<TargetMatch> &
     return;
   }
   String e;
+  if ((int)out.size() >= limit) return;
+  if (datasite::fresh()) {
+    std::vector<datasite::SatelliteEntry> found;
+    if (datasite::searchSatellites(q, limit - (int)out.size(), found, e)) {
+      for (auto &s : found) {
+        TargetMatch m = makeMatch("satellite", s.name, s.name, s.catnr, "data-site", s.intdes);
+        m.launch_date = s.launch_date;
+        out.push_back(m);
+      }
+      // TLEs for the first few results, so search can show where they are:
+      // results often share a file (STARLINK-1234, -1235...), so fetch at
+      // most two files and keep what's in them in RAM.
+      std::vector<String> want;
+      for (auto &s : found)
+        if (want.size() < 8) want.push_back(s.catnr);
+      std::vector<uint32_t> shards;
+      for (auto &c : want) {
+        Tle t;
+        uint32_t shard = c.toInt() / 100;
+        if (tle::cached(c, t) || std::find(shards.begin(), shards.end(), shard) != shards.end() || shards.size() >= 2)
+          continue;
+        shards.push_back(shard);
+        String se;
+        datasite::tleShard(
+            c.toInt(),
+            [&](const Tle &t) {
+              if (std::find(want.begin(), want.end(), t.catnr()) != want.end()) tle::remember(t);
+            },
+            se);
+      }
+      return;
+    }
+    Serial.printf("search: data site: %s; trying Celestrak\n", e.c_str());
+    e = "";
+  }
   auto found = tle::searchName(q, e);
   if (!e.isEmpty()) err = "Celestrak: " + e;
   for (auto &t : found) {
@@ -429,6 +513,27 @@ std::shared_ptr<Target> resolveSatellite(const TargetSpec &spec, bool allow_netw
     err = "No catalog number for '" + spec.query + "'";
     return nullptr;
   }
+  if (datasite::fresh()) {
+    // By name: an exact name match, or the only match.
+    std::vector<datasite::SatelliteEntry> found;
+    String e;
+    if (datasite::searchSatellites(spec.query, 20, found, e)) {
+      String needle = normalizeName(spec.query);
+      const datasite::SatelliteEntry *pick = nullptr;
+      int exact = 0;
+      for (auto &f : found)
+        if (normalizeName(f.name) == needle) { pick = &f; exact++; }
+      if (exact != 1) pick = found.size() == 1 ? &found[0] : nullptr;
+      if (!pick) {
+        err = found.empty() ? "No satellite matched '" + spec.query + "'."
+                            : "Ambiguous satellite '" + spec.query + "': search and pick one.";
+        return nullptr;
+      }
+      if (!tle::get(pick->catnr, t, err)) return nullptr;
+      return std::make_shared<SatelliteTarget>(t);
+    }
+    Serial.printf("resolve: data site: %s; trying Celestrak\n", e.c_str());
+  }
   auto found = tle::searchName(spec.query, err);
   String needle = normalizeName(spec.query);
   const Tle *pick = nullptr;
@@ -472,6 +577,31 @@ std::shared_ptr<Target> resolveSpacecraft(const TargetSpec &spec, String &err) {
     }
     id = pick->spec.identifier;
     name = pick->display_name;
+  }
+  if (datasite::fresh()) {
+    std::vector<datasite::GeoSample> geo;
+    String e;
+    if (datasite::ephemeris(id, geo, 400, e)) {
+      auto target = std::make_shared<SpacecraftTarget>();
+      target->kind = "spacecraft";
+      target->display_name = name;
+      target->spkid = id;
+      target->geocentric = true;
+      target->samples.reserve(geo.size());
+      for (auto &g : geo) target->samples.push_back({g.unix, 0, 0, g.ra_deg, g.dec_deg, g.dist_au});
+      std::lock_guard<std::mutex> l(spacecraft_mu);
+      spacecraft_cache[id] = std::make_shared<SpacecraftTarget>(*target);  // caller owns the original
+      return target;
+    }
+    if (e == "no ephemeris") {
+      // The site checks Horizons daily, so asking it directly won't help.
+      datasite::SpacecraftEntry s;
+      String fe;
+      String note = datasite::findSpacecraft(id, s, fe) ? spacecraftNote(s.ephem) : String();
+      err = name + ": " + (note.length() ? note : String("no current ephemeris."));
+      return nullptr;
+    }
+    Serial.printf("spacecraft: data site: %s; trying Horizons\n", e.c_str());
   }
   time_t now = time(nullptr);
   time_t start = now - 12 * 3600;

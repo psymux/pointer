@@ -1,4 +1,5 @@
-// TLE cache: RAM plus /tle/<catnr>.txt on LittleFS, refreshed from Celestrak.
+// TLE cache: RAM plus /tle/<catnr>.txt on LittleFS, refreshed from the data
+// site (see datasite.h), or from Celestrak when the site can't be used.
 #pragma once
 #include <Arduino.h>
 
@@ -17,6 +18,7 @@ constexpr uint32_t TTL_SECONDS = 6 * 3600;  // as in opi: re-fetch after 6 h
 // Cached TLE (fresh or stale) without touching the network.
 bool cached(const String &catnr, Tle &out);
 void store(const Tle &t);
+void remember(const Tle &t);  // RAM only (e.g. search results)
 // Fetch by catalog number unless the cache is fresh. Falls back to a stale
 // cached copy if the fetch fails.
 bool get(const String &catnr, Tle &out, String &err);

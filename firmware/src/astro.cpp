@@ -188,6 +188,21 @@ Vec3 moonGeocentric(double d) {
   return fromSpherical(lon, lat, r * EARTH_RADIUS_KM / AU_KM);
 }
 
+// Geocentric equatorial-of-date vector (AU) to topocentric RA/Dec: subtract
+// the observer's position.
+Equatorial topocentricVec(Vec3 q, const Observer &obs, double jd) {
+  double lst = gmstDeg(jd) + obs.lon_deg;
+  double rho = (EARTH_RADIUS_KM + obs.elevation_m / 1000.0) / AU_KM;
+  // Geocentric latitude, close enough with the WGS84 flattening.
+  double gclat = obs.lat_deg - 0.1924 * sind(2 * obs.lat_deg);
+  q.x -= rho * cosd(gclat) * cosd(lst);
+  q.y -= rho * cosd(gclat) * sind(lst);
+  q.z -= rho * sind(gclat);
+
+  double dist = sqrt(q.x * q.x + q.y * q.y + q.z * q.z);
+  return {wrap360(atan2(q.y, q.x) / DEG), asin(q.z / dist) / DEG, dist};
+}
+
 }  // namespace
 
 Equatorial bodyPosition(Body body, const Observer &obs, double jd) {
@@ -208,18 +223,11 @@ Equatorial bodyPosition(Body body, const Observer &obs, double jd) {
   // Ecliptic -> equatorial of date.
   double ecl = 23.4393 - 3.563e-7 * d;
   Vec3 q = {g.x, g.y * cosd(ecl) - g.z * sind(ecl), g.y * sind(ecl) + g.z * cosd(ecl)};
+  return topocentricVec(q, obs, jd);
+}
 
-  // Topocentric: subtract the observer's position (equatorial of date, AU).
-  double lst = gmstDeg(jd) + obs.lon_deg;
-  double rho = (EARTH_RADIUS_KM + obs.elevation_m / 1000.0) / AU_KM;
-  // Geocentric latitude, close enough with the WGS84 flattening.
-  double gclat = obs.lat_deg - 0.1924 * sind(2 * obs.lat_deg);
-  q.x -= rho * cosd(gclat) * cosd(lst);
-  q.y -= rho * cosd(gclat) * sind(lst);
-  q.z -= rho * sind(gclat);
-
-  double dist = sqrt(q.x * q.x + q.y * q.y + q.z * q.z);
-  return {wrap360(atan2(q.y, q.x) / DEG), asin(q.z / dist) / DEG, dist};
+Equatorial topocentric(const Equatorial &geo, const Observer &obs, double jd) {
+  return topocentricVec(fromSpherical(geo.ra_deg, geo.dec_deg, geo.distance), obs, jd);
 }
 
 }  // namespace astro

@@ -5,6 +5,8 @@
 // form. The clock comes from NTP; nothing is tracked until it's set.
 #pragma once
 #include <Arduino.h>
+#include <ArduinoJson.h>
+
 #include <functional>
 
 namespace net {
@@ -24,11 +26,18 @@ void setCredentials(const String &ssid, const String &password);
 
 // HTTPS GET. onLine is called for each line of the body (without CR/LF);
 // return false from it to stop early. Returns the HTTP status (or a
-// negative HTTPClient error) and fills err on failure.
+// negative HTTPClient error) and fills err on failure. With root_ca (PEM,
+// one or more certificates) the server's chain must verify against it;
+// without, the certificate isn't checked.
 int getLines(const String &url, const std::function<bool(const String &)> &onLine, String &err,
-             uint32_t timeout_ms = 15000);
+             uint32_t timeout_ms = 15000, const char *root_ca = nullptr);
 // HTTPS GET of a small body into a String (capped at max_bytes).
-int getText(const String &url, String &body, String &err, size_t max_bytes = 32768, uint32_t timeout_ms = 15000);
+int getText(const String &url, String &body, String &err, size_t max_bytes = 32768, uint32_t timeout_ms = 15000,
+            const char *root_ca = nullptr);
+// HTTPS GET of a JSON body, parsed straight from the stream (through filter,
+// if it isn't null, to keep only the fields needed). 200 only on success.
+int getJson(const String &url, JsonDocument &doc, const JsonDocument *filter, String &err,
+            uint32_t timeout_ms = 15000, const char *root_ca = nullptr);
 String urlEncode(const String &s);
 
 }  // namespace net

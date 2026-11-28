@@ -6,6 +6,7 @@
 #include <map>
 
 #include "catalog.h"
+#include "datasite.h"
 #include "net.h"
 #include "tle.h"
 
@@ -382,6 +383,7 @@ static void serviceNetwork() {
   static uint32_t last_tle = 0, last_horizon = 0, last_refresh_check = 0, last_prefetch = 0;
   uint32_t now_ms = millis();
   bool can_fetch = net::online() && net::timeValid();
+  if (can_fetch) datasite::poll();  // hourly manifest check
 
   // Pick up where we were before the reboot, once a fetch is possible
   // (satellites and spacecraft need one; the rest resolve anyway).
@@ -446,9 +448,10 @@ static void serviceNetwork() {
     }
   }
 
-  // One TLE per 8 s for every satellite in the lists, oldest first: the
-  // 128-item Electron list fills in about 17 minutes after a cold start.
-  if (now_ms - last_tle > 8000 && can_fetch) {
+  // TLEs for every satellite in the lists. From the data site, one file every
+  // 2 s (each holds 100 catalog numbers, so it often refreshes several);
+  // from Celestrak, one TLE every 8 s.
+  if (now_ms - last_tle > (datasite::fresh() ? 2000u : 8000u) && can_fetch) {
     last_tle = now_ms;
     std::vector<String> catnrs;
     {

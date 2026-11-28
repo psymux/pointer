@@ -2,9 +2,11 @@
 
 #include <LittleFS.h>
 
+#include <algorithm>
 #include <map>
 #include <mutex>
 
+#include "datasite.h"
 #include "net.h"
 
 static const char *CELESTRAK = "https://celestrak.org/NORAD/elements/gp.php";
@@ -91,12 +93,50 @@ bool cached(const String &catnr, Tle &out) {
   return true;
 }
 
+void remember(const Tle &t) {
+  Lock l(mu);
+  ram[t.catnr()] = t;
+}
+
+// Within the TTL, or as new as anything the data site has: refetching then
+// would only bring back the same elements.
 static bool fresh(const Tle &t) {
   uint32_t now = time(nullptr);
-  return t.fetched && now >= t.fetched && now - t.fetched < TTL_SECONDS;
+  if (t.fetched && now >= t.fetched && now - t.fetched < TTL_SECONDS) return true;
+  return datasite::fresh() && t.fetched >= datasite::tleUpdated();
+}
+
+// From the data site's file for catnr. Every TLE in that file whose catalog
+// number is in also, and stale here, is refreshed too (one request instead of
+// several, as list items often share a file).
+static bool fromSite(const String &catnr, Tle &out, String &err, const std::vector<String> *also = nullptr) {
+  bool found = false;
+  bool ok = datasite::tleShard(
+      catnr.toInt(),
+      [&](const Tle &t) {
+        String c = t.catnr();
+        if (c == catnr) {
+          out = t;
+          found = true;
+          store(t);
+        } else if (also && std::find(also->begin(), also->end(), c) != also->end()) {
+          Tle mine;
+          if (!cached(c, mine) || !fresh(mine)) store(t);
+        }
+      },
+      err);
+  if (ok && !found) err = "not on the data site";
+  return ok && found;
 }
 
 static bool fetchCatnr(const String &catnr, Tle &out, String &err) {
+  // The data site first; Celestrak directly if the site is stale or
+  // unreachable, or doesn't carry this object (it has the active group).
+  if (datasite::fresh()) {
+    String e;
+    if (fromSite(catnr, out, e)) return true;
+    Serial.printf("tle: %s: data site: %s; trying Celestrak\n", catnr.c_str(), e.c_str());
+  }
   String body;
   int code = net::getText(String(CELESTRAK) + "?CATNR=" + catnr + "&FORMAT=TLE", body, err, 1024);
   if (code != 200) return false;
@@ -156,6 +196,7 @@ bool refreshOne(const std::vector<String> &catnrs) {
     Tle t;
     if (cached(c, t) && fresh(t)) continue;
     String err;
+    if (datasite::fresh() && fromSite(c, t, err, &catnrs)) return true;
     if (!fetchCatnr(c, t, err)) {
       Lock l(mu);
       failed[c] = now;
