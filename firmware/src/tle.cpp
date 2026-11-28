@@ -25,17 +25,66 @@ String Tle::catnr() const {
 
 namespace tle {
 
+// TLEs in RAM, capped: each is ~280 bytes, and the 128-item Electron list
+// alone would hold ~34 KB, leaving too little heap for a TLS session (the
+// classic ESP32 needs ~70 KB). Stored TLEs are read back from flash.
 static std::map<String, Tle> ram;
-// Failed fetches, so the background refresher doesn't hammer Celestrak for
-// objects it has no data for (e.g. classified payloads).
+static constexpr size_t RAM_MAX = 32;
+
+static void keep(const String &catnr, const Tle &t) {  // call with mu held
+  if (ram.size() >= RAM_MAX && !ram.count(catnr)) ram.erase(ram.begin());
+  ram[catnr] = t;
+}
+// Failed Celestrak fetches, so the pointer doesn't keep asking for objects it
+// has no data for (classified or re-entered payloads). Celestrak firewalls
+// clients that repeatedly do (it blocked this network on 28 Nov 2026 after a
+// few reboots' worth of retries), so the list is kept on flash: a reboot
+// mustn't start the retries over.
 static std::map<String, uint32_t> failed;
-static constexpr uint32_t FAIL_BACKOFF_S = 6 * 3600;
+static bool failed_loaded = false;
+// Objects the data site didn't have, by the site's TLE timestamp then: no
+// point asking again until the site updates (every 2 h).
+static std::map<String, uint32_t> missing;
+static constexpr uint32_t FAIL_BACKOFF_S = 24 * 3600;
+static const char *FAILED_PATH = "/tle/failed.txt";
 // The web handlers and the background fetch task both use the cache.
 // Held only around map and file access, never across a fetch.
 static std::recursive_mutex mu;
 using Lock = std::lock_guard<std::recursive_mutex>;
 
-static String pathFor(const String &catnr) { return "/tle/" + catnr + ".txt"; }
+static void migrateOld();  // below: once, from the old one-file-per-TLE layout
+
+static void loadFailed() {  // call with mu held
+  if (failed_loaded) return;
+  failed_loaded = true;
+  File f = LittleFS.open(FAILED_PATH, "r");
+  if (!f) return;
+  while (f.available()) {
+    String line = f.readStringUntil('\n');
+    int sp = line.indexOf(' ');
+    if (sp > 0) failed[line.substring(0, sp)] = line.substring(sp + 1).toInt();
+  }
+  f.close();
+}
+
+static void markFailed(const String &catnr) {
+  Lock l(mu);
+  loadFailed();
+  uint32_t now = time(nullptr);
+  failed[catnr] = now;
+  File f = LittleFS.open(FAILED_PATH, "w", true);
+  if (!f) return;
+  for (auto &kv : failed)
+    if (now - kv.second < FAIL_BACKOFF_S) f.printf("%s %lu\n", kv.first.c_str(), (unsigned long)kv.second);
+  f.close();
+}
+
+static bool recentlyFailed(const String &catnr) {
+  Lock l(mu);
+  loadFailed();
+  auto it = failed.find(catnr);
+  return it != failed.end() && (uint32_t)time(nullptr) - it->second < FAIL_BACKOFF_S;
+}
 
 std::vector<Tle> parse(const String &text) {
   std::vector<Tle> out;
@@ -60,15 +109,114 @@ std::vector<Tle> parse(const String &text) {
   return out;
 }
 
+// Stored TLEs: one file of fixed-size records, kept open, with an index of
+// catalog number -> record in RAM (~8 bytes each). One file per TLE made
+// every read an open() in a 130-file directory, ~50-80 ms each on LittleFS:
+// the Electron list's status took 20-35 s, blocking the web server.
+struct Record {
+  uint32_t catnr, fetched;
+  char name[28], line1[70], line2[70];
+};
+static const char *STORE_PATH = "/tle/store.bin";
+static File store_file;
+static std::map<uint32_t, uint16_t> slots;  // catnr -> record number
+static bool store_open = false;
+
+static bool openStore() {  // call with mu held
+  if (store_open) return (bool)store_file;
+  store_open = true;
+  if (!LittleFS.exists(STORE_PATH)) {
+    File f = LittleFS.open(STORE_PATH, "w", true);
+    if (f) f.close();
+  }
+  store_file = LittleFS.open(STORE_PATH, "r+");
+  if (!store_file) {
+    Serial.println("tle: can't open the TLE store");
+    return false;
+  }
+  Record r;
+  uint16_t n = store_file.size() / sizeof(Record);
+  for (uint16_t i = 0; i < n; i++) {
+    store_file.seek((size_t)i * sizeof(Record));
+    if (store_file.read((uint8_t *)&r, sizeof r) != sizeof r) break;
+    if (r.catnr) slots[r.catnr] = i;
+  }
+  migrateOld();
+  return true;
+}
+
+static void copyField(char *dst, size_t size, const String &src) {
+  strlcpy(dst, src.c_str(), size);
+}
+
+static void writeRecord(const Tle &t) {  // call with mu held
+  if (!openStore()) return;
+  uint32_t c = t.catnr().toInt();
+  if (!c) return;
+  auto it = slots.find(c);
+  uint16_t slot = it != slots.end() ? it->second : store_file.size() / sizeof(Record);
+  Record r{};
+  r.catnr = c;
+  r.fetched = t.fetched;
+  copyField(r.name, sizeof r.name, t.name);
+  copyField(r.line1, sizeof r.line1, t.line1);
+  copyField(r.line2, sizeof r.line2, t.line2);
+  store_file.seek((size_t)slot * sizeof(Record));
+  store_file.write((const uint8_t *)&r, sizeof r);
+  store_file.flush();
+  slots[c] = slot;
+}
+
+static bool readRecord(uint32_t c, Tle &out) {  // call with mu held
+  if (!openStore()) return false;
+  auto it = slots.find(c);
+  if (it == slots.end()) return false;
+  Record r;
+  store_file.seek((size_t)it->second * sizeof(Record));
+  if (store_file.read((uint8_t *)&r, sizeof r) != sizeof r || r.catnr != c) return false;
+  r.name[sizeof r.name - 1] = r.line1[sizeof r.line1 - 1] = r.line2[sizeof r.line2 - 1] = 0;
+  out = Tle{r.name, r.line1, r.line2, r.fetched};
+  return out.line1.startsWith("1 ") && out.line2.startsWith("2 ");
+}
+
+// Once: move TLEs from the old one-file-per-TLE layout (/tle/<catnr>.txt)
+// into the store.
+static void migrateOld() {  // call with mu held
+  std::vector<String> paths;
+  File dir = LittleFS.open("/tle");
+  if (!dir || !dir.isDirectory()) return;
+  for (File f = dir.openNextFile(); f; f = dir.openNextFile()) {
+    String name = f.name();
+    f.close();
+    if (name.endsWith(".txt") && isdigit((unsigned char)name[0])) paths.push_back("/tle/" + name);
+  }
+  dir.close();
+  int moved = 0;
+  for (auto &path : paths) {
+    File f = LittleFS.open(path, "r");
+    if (!f) continue;
+    Tle t;
+    t.fetched = f.readStringUntil('\n').toInt();
+    t.name = f.readStringUntil('\n');
+    t.line1 = f.readStringUntil('\n');
+    t.line2 = f.readStringUntil('\n');
+    f.close();
+    t.name.trim(); t.line1.trim(); t.line2.trim();
+    if (t.line1.startsWith("1 ") && t.line2.startsWith("2 ")) {
+      writeRecord(t);
+      moved++;
+    }
+    LittleFS.remove(path);
+  }
+  if (moved) Serial.printf("tle: moved %d TLEs into %s\n", moved, STORE_PATH);
+}
+
 void store(const Tle &t) {
   Lock l(mu);
   String c = t.catnr();
-  ram[c] = t;
+  keep(c, t);
   failed.erase(c);
-  File f = LittleFS.open(pathFor(c), "w", true);
-  if (!f) return;
-  f.printf("%lu\n%s\n%s\n%s\n", (unsigned long)t.fetched, t.name.c_str(), t.line1.c_str(), t.line2.c_str());
-  f.close();
+  writeRecord(t);
 }
 
 bool cached(const String &catnr, Tle &out) {
@@ -78,24 +226,16 @@ bool cached(const String &catnr, Tle &out) {
     out = it->second;
     return true;
   }
-  File f = LittleFS.open(pathFor(catnr), "r");
-  if (!f) return false;
   Tle t;
-  t.fetched = f.readStringUntil('\n').toInt();
-  t.name = f.readStringUntil('\n');
-  t.line1 = f.readStringUntil('\n');
-  t.line2 = f.readStringUntil('\n');
-  f.close();
-  t.name.trim(); t.line1.trim(); t.line2.trim();
-  if (!t.line1.startsWith("1 ") || !t.line2.startsWith("2 ")) return false;
-  ram[catnr] = t;
+  if (!readRecord(catnr.toInt(), t)) return false;
+  keep(catnr, t);
   out = t;
   return true;
 }
 
 void remember(const Tle &t) {
   Lock l(mu);
-  ram[t.catnr()] = t;
+  keep(t.catnr(), t);
 }
 
 // Within the TTL, or as new as anything the data site has: refetching then
@@ -129,22 +269,29 @@ static bool fromSite(const String &catnr, Tle &out, String &err, const std::vect
   return ok && found;
 }
 
-static bool fetchCatnr(const String &catnr, Tle &out, String &err) {
-  // The data site first; Celestrak directly if the site is stale or
-  // unreachable, or doesn't carry this object (it has the active group).
+static bool fetchCatnr(const String &catnr, Tle &out, String &err, const std::vector<String> *also = nullptr) {
+  // The data site first. Celestrak directly only if the site is stale or
+  // unreachable: an object a fresh site doesn't carry has no public elements
+  // (the site has Celestrak's active group, and rechecks the extras itself).
   if (datasite::fresh()) {
     String e;
-    if (fromSite(catnr, out, e)) return true;
+    if (fromSite(catnr, out, e, also)) return true;
+    if (e == "not on the data site") {
+      err = "no current TLE for " + catnr + " (not on the data site)";
+      return false;
+    }
     Serial.printf("tle: %s: data site: %s; trying Celestrak\n", catnr.c_str(), e.c_str());
+  }
+  if (recentlyFailed(catnr)) {
+    err = "no TLE for " + catnr + " (Celestrak had none recently)";
+    return false;
   }
   String body;
   int code = net::getText(String(CELESTRAK) + "?CATNR=" + catnr + "&FORMAT=TLE", body, err, 1024);
-  if (code != 200) return false;
-  auto found = parse(body);
+  auto found = code == 200 ? parse(body) : std::vector<Tle>();
   if (found.empty()) {
-    err = "no TLE found for catalog number " + catnr;
-    Lock l(mu);
-    failed[catnr] = time(nullptr);
+    if (code == 200) err = "no TLE found for catalog number " + catnr;
+    markFailed(catnr);
     return false;
   }
   out = found[0];
@@ -179,28 +326,28 @@ std::vector<Tle> searchName(const String &name, String &err) {
   Lock l(mu);
   for (auto &t : out) {
     t.fetched = now;
-    ram[t.catnr()] = t;  // RAM only: a broad search can return hundreds
+    keep(t.catnr(), t);  // RAM only: a broad search can return hundreds
   }
   return out;
 }
 
 bool refreshOne(const std::vector<String> &catnrs) {
-  uint32_t now = time(nullptr);
   for (const String &c : catnrs) {
     if (c.isEmpty()) continue;
+    if (recentlyFailed(c)) continue;
     {
+      // Not on a fresh data site: skip until the site has new data.
       Lock l(mu);
-      auto f = failed.find(c);
-      if (f != failed.end() && now - f->second < FAIL_BACKOFF_S) continue;
+      auto m = missing.find(c);
+      if (m != missing.end() && m->second == datasite::tleUpdated()) continue;
     }
     Tle t;
     if (cached(c, t) && fresh(t)) continue;
     String err;
-    if (datasite::fresh() && fromSite(c, t, err, &catnrs)) return true;
-    if (!fetchCatnr(c, t, err)) {
-      Lock l(mu);
-      failed[c] = now;
+    if (!fetchCatnr(c, t, err, &catnrs)) {
       Serial.printf("tle: %s: %s\n", c.c_str(), err.c_str());
+      Lock l(mu);
+      if (err.endsWith("(not on the data site)")) missing[c] = datasite::tleUpdated();
     }
     return true;
   }

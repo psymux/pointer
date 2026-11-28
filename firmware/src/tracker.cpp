@@ -471,6 +471,7 @@ static void serviceNetwork() {
 }
 
 static void netTask(void *) {
+  net::markBackgroundTask();  // its fetches give way to web requests
   for (;;) {
     serviceNetwork();
     vTaskDelay(pdMS_TO_TICKS(500));

@@ -155,6 +155,10 @@ class SatelliteTarget : public Target {
   bool needsRefresh(double unix) override { return tle.fetched && unix - tle.fetched > tle::TTL_SECONDS; }
 };
 
+// Samples kept from a data-site ephemeris: 7 days hourly, 33 h at 10 min,
+// 6.6 h at 2 min (32 bytes each). Refetched when 2 h are left.
+constexpr size_t SITE_MAX_SAMPLES = 200;
+
 struct EphemSample {
   double unix;
   float az, alt, ra, dec, dist_au;
@@ -169,8 +173,12 @@ class SpacecraftTarget : public Target {
  public:
   String spkid;
   bool geocentric = false;
-  std::vector<EphemSample> samples;
+  // Read-only once built, and shared by every copy of this target (the cache
+  // hands out copies), so a copy doesn't need another few KB of heap.
+  std::shared_ptr<const std::vector<EphemSample>> data;
   bool stateAt(double unix, const astro::Observer &obs, TargetState &out, String &err) override {
+    static const std::vector<EphemSample> none;
+    const std::vector<EphemSample> &samples = data ? *data : none;
     if (samples.size() < 2 || unix < samples.front().unix || unix > samples.back().unix) {
       err = "The ephemeris doesn't cover now; refreshing";
       return false;
@@ -208,7 +216,7 @@ class SpacecraftTarget : public Target {
     return true;
   }
   bool needsRefresh(double unix) override {
-    return samples.size() < 2 || samples.back().unix - unix < 2 * 3600;
+    return !data || data->size() < 2 || data->back().unix - unix < 2 * 3600;
   }
 };
 
@@ -408,7 +416,7 @@ void searchSatellites(const String &query, int limit, std::vector<TargetMatch> &
       }
       // TLEs for the first few results, so search can show where they are:
       // results often share a file (STARLINK-1234, -1235...), so fetch at
-      // most two files and keep what's in them in RAM.
+      // most three files and keep what's in them in RAM.
       std::vector<String> want;
       for (auto &s : found)
         if (want.size() < 8) want.push_back(s.catnr);
@@ -416,7 +424,7 @@ void searchSatellites(const String &query, int limit, std::vector<TargetMatch> &
       for (auto &c : want) {
         Tle t;
         uint32_t shard = c.toInt() / 100;
-        if (tle::cached(c, t) || std::find(shards.begin(), shards.end(), shard) != shards.end() || shards.size() >= 2)
+        if (tle::cached(c, t) || std::find(shards.begin(), shards.end(), shard) != shards.end() || shards.size() >= 3)
           continue;
         shards.push_back(shard);
         String se;
@@ -578,20 +586,27 @@ std::shared_ptr<Target> resolveSpacecraft(const TargetSpec &spec, String &err) {
     id = pick->spec.identifier;
     name = pick->display_name;
   }
+  auto target = std::make_shared<SpacecraftTarget>();
+  target->kind = "spacecraft";
+  target->display_name = name;
+  target->spkid = id;
+  auto keep = [&](std::vector<EphemSample> &&v) {
+    target->data = std::make_shared<const std::vector<EphemSample>>(std::move(v));
+    std::lock_guard<std::mutex> l(spacecraft_mu);
+    spacecraft_cache[id] = std::make_shared<SpacecraftTarget>(*target);  // shares the samples
+    return target;
+  };
   if (datasite::fresh()) {
-    std::vector<datasite::GeoSample> geo;
+    // Reserved before connecting, while the heap isn't yet split up by TLS.
+    std::vector<EphemSample> v;
+    v.reserve(SITE_MAX_SAMPLES);
     String e;
-    if (datasite::ephemeris(id, geo, 400, e)) {
-      auto target = std::make_shared<SpacecraftTarget>();
-      target->kind = "spacecraft";
-      target->display_name = name;
-      target->spkid = id;
+    bool ok = datasite::ephemeris(id, SITE_MAX_SAMPLES, [&](const datasite::GeoSample &g) {
+      v.push_back({g.unix, 0, 0, g.ra_deg, g.dec_deg, g.dist_au});
+    }, e);
+    if (ok) {
       target->geocentric = true;
-      target->samples.reserve(geo.size());
-      for (auto &g : geo) target->samples.push_back({g.unix, 0, 0, g.ra_deg, g.dec_deg, g.dist_au});
-      std::lock_guard<std::mutex> l(spacecraft_mu);
-      spacecraft_cache[id] = std::make_shared<SpacecraftTarget>(*target);  // caller owns the original
-      return target;
+      return keep(std::move(v));
     }
     if (e == "no ephemeris") {
       // The site checks Horizons daily, so asking it directly won't help.
@@ -616,10 +631,8 @@ std::shared_ptr<Target> resolveSpacecraft(const TargetSpec &spec, String &err) {
                "&STOP_TIME=" + net::urlEncode("'" + isoMinute(stop) + "'") +
                "&STEP_SIZE=" + net::urlEncode("'5 min'") + "&QUANTITIES=" + net::urlEncode("'1,4,20'") +
                "&CSV_FORMAT=YES&ANG_FORMAT=DEG&CAL_FORMAT=JD&EXTRA_PREC=NO";
-  auto target = std::make_shared<SpacecraftTarget>();
-  target->kind = "spacecraft";
-  target->display_name = name;
-  target->spkid = id;
+  std::vector<EphemSample> v;
+  v.reserve(24 * 12 + 1);
   bool in_table = false;
   String e;
   // Rows: JDUT, sun flag, moon flag, RA, DEC, Azi, Elev, delta, deldot,
@@ -641,8 +654,8 @@ std::shared_ptr<Target> resolveSpacecraft(const TargetSpec &spec, String &err) {
         // Az/El are "n.a." when Horizons can't compute them; skip those rows.
         if (col < 8 || f[5] == "n.a." || f[6] == "n.a.") return true;
         double jd = strtod(f[0].c_str(), nullptr);
-        target->samples.push_back({(jd - 2440587.5) * 86400.0, f[5].toFloat(), f[6].toFloat(), f[3].toFloat(),
-                                   f[4].toFloat(), f[7].toFloat()});
+        v.push_back({(jd - 2440587.5) * 86400.0, f[5].toFloat(), f[6].toFloat(), f[3].toFloat(), f[4].toFloat(),
+                     f[7].toFloat()});
         return true;
       },
       e, 30000);
@@ -650,13 +663,11 @@ std::shared_ptr<Target> resolveSpacecraft(const TargetSpec &spec, String &err) {
     err = "Horizons: " + e;
     return nullptr;
   }
-  if (target->samples.size() < 2) {
+  if (v.size() < 2) {
     err = "Horizons returned no ephemeris samples for " + name + ".";
     return nullptr;
   }
-  std::lock_guard<std::mutex> l(spacecraft_mu);
-  spacecraft_cache[id] = std::make_shared<SpacecraftTarget>(*target);  // caller owns the original
-  return target;
+  return keep(std::move(v));
 }
 
 std::shared_ptr<Target> resolveKind(const TargetSpec &spec, bool allow_network, String &err) {

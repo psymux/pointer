@@ -39,5 +39,9 @@ int getText(const String &url, String &body, String &err, size_t max_bytes = 327
 int getJson(const String &url, JsonDocument &doc, const JsonDocument *filter, String &err,
             uint32_t timeout_ms = 15000, const char *root_ca = nullptr);
 String urlEncode(const String &s);
+// Call from the background fetch task: its requests then give way to
+// queued requests from other tasks (web handlers). One request runs at a
+// time either way.
+void markBackgroundTask();
 
 }  // namespace net

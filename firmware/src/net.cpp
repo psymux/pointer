@@ -7,6 +7,9 @@
 #include <WiFiClientSecure.h>
 #include <sys/time.h>
 
+#include <atomic>
+#include <mutex>
+
 #include "config.h"
 
 namespace net {
@@ -128,36 +131,89 @@ String urlEncode(const String &s) {
 // GET url and, on a 200, hand the open connection to read(), which returns
 // the status to report. Everything else (no network, TLS failure, non-200)
 // returns before read() with err set.
+//
+// One request at a time: each TLS session takes ~40 KB of heap, and a web
+// search running alongside a background fetch ran the classic ESP32 out of
+// memory. Recursive so a callback that fetched again couldn't deadlock.
+static std::recursive_mutex request_mu;
+// Requests from the background task wait while one from anywhere else (a
+// web handler: someone is waiting for the page) is queued, so a list
+// refresh can't keep a search waiting for tens of seconds.
+static TaskHandle_t background_task = nullptr;
+static std::atomic<int> foreground_waiting{0};
+
+void markBackgroundTask() { background_task = xTaskGetCurrentTaskHandle(); }
+
 static int withGet(const String &url, const char *root_ca, uint32_t timeout_ms, String &err,
                    const std::function<int(HTTPClient &, WiFiClient *)> &read) {
   if (!online()) {
     err = "no internet connection";
     return -1;
   }
-  WiFiClientSecure client;
-  if (root_ca) client.setCACert(root_ca);
-  else client.setInsecure();  // public, non-secret data only (TLEs, ephemerides)
-  HTTPClient http;
-  http.useHTTP10(true);  // no chunked encoding, so the body can be read as lines
-  http.setTimeout(timeout_ms);
-  http.setConnectTimeout(timeout_ms);
-  http.setUserAgent("pointer-esp32/1.0");
-  if (!http.begin(client, url)) {
-    err = "bad URL";
-    return -1;
-  }
-  int code = http.GET();
-  if (code != HTTP_CODE_OK) {
-    err = code > 0 ? "HTTP " + String(code) : http.errorToString(code);
-    // A refused certificate shows up only as a failed connection; say so.
-    char buf[96];
-    if (code < 0 && root_ca && client.lastError(buf, sizeof buf)) err += String(" (TLS: ") + buf + ")";
+  uint32_t t_start = millis();
+  bool background = background_task && xTaskGetCurrentTaskHandle() == background_task;
+  if (background)
+    while (foreground_waiting.load() > 0) vTaskDelay(pdMS_TO_TICKS(50));
+  else
+    foreground_waiting++;
+  request_mu.lock();
+  if (!background) foreground_waiting--;
+  std::lock_guard<std::recursive_mutex> one_at_a_time(request_mu, std::adopt_lock);
+  uint32_t t_locked = millis(), t_headers = 0;
+  // Slow requests are worth knowing about: say where the time went.
+  struct SlowLog {
+    const String &url;
+    uint32_t &start, &locked, &headers;
+    ~SlowLog() {
+      uint32_t now = millis();
+      if (now - start > 3000)
+        Serial.printf("net: %lu ms (queued %lu, connect+headers %lu, body %lu): %s\n", (unsigned long)(now - start),
+                      (unsigned long)(locked - start), (unsigned long)((headers ? headers : now) - locked),
+                      (unsigned long)(headers ? now - headers : 0), url.c_str());
+    }
+  } slow_log{url, t_start, t_locked, t_headers};
+  // A checked connection to the data site occasionally fails inside mbedTLS
+  // (about 1 in 30 on the classic ESP32, with the same chain that verifies
+  // every other time), so one that fails before any reply gets one retry.
+  for (int attempt = 0;; attempt++) {
+    WiFiClientSecure client;
+    if (root_ca) client.setCACert(root_ca);
+    else client.setInsecure();  // public, non-secret data only (TLEs, ephemerides)
+    // The handshake has its own timeout (120 s by default), which held the
+    // single request slot, and with it the web server, for two minutes.
+    client.setHandshakeTimeout((timeout_ms + 999) / 1000);
+    HTTPClient http;
+    http.useHTTP10(true);  // no chunked encoding, so the body can be read as lines
+    http.setTimeout(timeout_ms);
+    http.setConnectTimeout(timeout_ms);
+    http.setUserAgent("pointer-esp32/1.0");
+    if (!http.begin(client, url)) {
+      err = "bad URL";
+      return -1;
+    }
+    int code = http.GET();
+    if (code != HTTP_CODE_OK) {
+      err = code > 0 ? "HTTP " + String(code) : http.errorToString(code);
+      // A refused certificate shows up only as a failed connection; say so.
+      char buf[96];
+      bool tls_error = code < 0 && root_ca && client.lastError(buf, sizeof buf);
+      if (tls_error) {
+        err += String(" (TLS: ") + buf + ")";
+        Serial.printf("net: TLS failed (try %d) with %lu bytes free, largest block %lu: %s\n", attempt + 1,
+                      (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMaxAllocHeap(), err.c_str());
+      }
+      http.end();
+      if (tls_error && attempt == 0) {
+        delay(300);
+        continue;
+      }
+      return code;
+    }
+    t_headers = millis();
+    code = read(http, http.getStreamPtr());
     http.end();
     return code;
   }
-  code = read(http, http.getStreamPtr());
-  http.end();
-  return code;
 }
 
 int getLines(const String &url, const std::function<bool(const String &)> &onLine, String &err,

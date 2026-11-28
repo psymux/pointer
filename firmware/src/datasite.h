@@ -24,6 +24,9 @@ bool poll();
 bool fresh();
 uint32_t tleUpdated();  // when the site's TLEs came from Celestrak (unix), 0 if unknown
 void statusJson(JsonObject o);
+// Serial "fetchtest N": fetch the manifest N times with the pinned
+// certificates, then N times unchecked, and report failures and times.
+void fetchTest(int n);
 
 // Every TLE in the site's file that holds catnr.
 bool tleShard(uint32_t catnr, const std::function<void(const Tle &)> &onTle, String &err);
@@ -47,8 +50,11 @@ struct GeoSample {
   double unix;
   float ra_deg, dec_deg, dist_au;  // geocentric astrometric, J2000
 };
-// The ephemeris from the last sample before now, at most max_samples.
-// Returns false with err "no ephemeris" when the site has none for id.
-bool ephemeris(const String &id, std::vector<GeoSample> &out, size_t max_samples, String &err);
+// The ephemeris from the last sample before now, at most max_samples, each
+// handed to onSample as it's read (so the caller can store them without an
+// intermediate copy). Returns false with err "no ephemeris" when the site has
+// none for id, or "...has run out" with fewer than 2 samples.
+bool ephemeris(const String &id, size_t max_samples, const std::function<void(const GeoSample &)> &onSample,
+               String &err);
 
 }  // namespace datasite

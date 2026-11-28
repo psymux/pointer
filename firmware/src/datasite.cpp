@@ -23,11 +23,7 @@ uint32_t last_poll_ms = 0;
 bool polled_once = false;
 bool last_ok = false;
 uint32_t generated_unix = 0, tle_updated_unix = 0, spacecraft_count = 0, spacecraft_ok = 0;
-String spacecraft_sha, error;
-
-// The spacecraft index, kept until the manifest says it changed.
-std::vector<SpacecraftEntry> sc_index;
-String sc_index_sha;
+String error;
 
 String url(const String &path) {
   String base = config.data_url;
@@ -50,7 +46,6 @@ bool fetchManifest(String &err) {
   tle_updated_unix = doc["tle"]["updated_unix"] | 0;
   spacecraft_count = doc["spacecraft"]["count"] | 0;
   spacecraft_ok = doc["spacecraft"]["with_ephemeris"] | 0;
-  spacecraft_sha = doc["spacecraft"]["sha256"] | "";
   have_manifest = true;
   return true;
 }
@@ -63,31 +58,21 @@ Ephem ephemFromStatus(const char *s) {
   return Ephem::Unknown;
 }
 
-// Loads the spacecraft index unless the cached copy is current.
-bool loadSpacecraft(String &err) {
-  String want;
-  {
-    Lock l(mu);
-    if (!sc_index.empty() && sc_index_sha == spacecraft_sha) return true;
-    want = spacecraft_sha;
-  }
-  JsonDocument filter;
-  filter[0]["id"] = true;
-  filter[0]["name"] = true;
-  filter[0]["designation"] = true;
-  filter[0]["status"] = true;
-  JsonDocument doc;
-  if (net::getJson(url("spacecraft/index.json"), doc, &filter, err, 20000, ca()) != 200) {
-    Lock l(mu);
-    return !sc_index.empty();  // an older index beats none
-  }
-  std::vector<SpacecraftEntry> fresh_index;
-  for (JsonObject o : doc.as<JsonArray>())
-    fresh_index.push_back({o["id"] | "", o["name"] | "", o["designation"] | "", ephemFromStatus(o["status"])});
-  Lock l(mu);
-  sc_index.swap(fresh_index);
-  sc_index_sha = want;
-  return true;
+// Streams spacecraft/index.txt (id|name|designation|status), one entry at a
+// time, so the index never has to fit in memory. onEntry returns false to
+// stop.
+bool eachSpacecraft(const std::function<bool(const SpacecraftEntry &)> &onEntry, String &err) {
+  int code = net::getLines(
+      url("spacecraft/index.txt"),
+      [&](const String &line) {
+        int a = line.indexOf('|'), b = line.indexOf('|', a + 1), c = line.indexOf('|', b + 1);
+        if (a < 0 || b < 0 || c < 0) return true;
+        SpacecraftEntry e{line.substring(0, a), line.substring(a + 1, b), line.substring(b + 1, c),
+                          ephemFromStatus(line.substring(c + 1).c_str())};
+        return onEntry(e);
+      },
+      err, 15000, ca());
+  return code == 200;
 }
 
 // Lower-cased runs of a-z0-9, as the site's index splits names.
@@ -115,6 +100,26 @@ bool allDigits(const String &s) {
 }  // namespace
 
 bool enabled() { return config.data_url.length() > 0; }
+
+void fetchTest(int n) {
+  for (int pinned = 1; pinned >= 0; pinned--) {
+    int ok = 0;
+    uint32_t total = 0, worst = 0;
+    for (int i = 0; i < n; i++) {
+      String body, err;
+      uint32_t t = millis();
+      int code = net::getText(url("manifest.json"), body, err, 4096, 15000, pinned ? ca() : nullptr);
+      uint32_t dt = millis() - t;
+      total += dt;
+      worst = max(worst, dt);
+      if (code == 200) ok++;
+      else Serial.printf("fetchtest: %s #%d: %s (%lu ms)\n", pinned ? "pinned" : "unchecked", i, err.c_str(), (unsigned long)dt);
+    }
+    Serial.printf("fetchtest: %s certificate: %d/%d ok, mean %lu ms, worst %lu ms, heap %lu, largest block %lu\n",
+                  pinned ? "pinned" : "unchecked", ok, n, (unsigned long)(total / max(n, 1)), (unsigned long)worst,
+                  (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMaxAllocHeap());
+  }
+}
 
 bool poll() {
   if (!enabled() || !net::online()) return false;
@@ -225,39 +230,51 @@ bool searchSatellites(const String &query, int limit, std::vector<SatelliteEntry
 }
 
 bool searchSpacecraft(const String &query, int limit, std::vector<SpacecraftEntry> &out, String &err) {
-  if (!loadSpacecraft(err)) return false;
-  err = "";
   String needle = targets::normalizeName(query);
-  Lock l(mu);
-  // Craft with an ephemeris first, then the rest, each in index (name) order.
-  for (int pass = 0; pass < 2; pass++)
-    for (auto &s : sc_index) {
-      if ((int)out.size() >= limit) return true;
-      if ((s.ephem == Ephem::Ok) != (pass == 0)) continue;
-      if (targets::normalizeName(s.name).indexOf(needle) >= 0 || targets::normalizeName(s.designation) == needle ||
-          s.id == query)
-        out.push_back(s);
-    }
+  if (needle.isEmpty() || limit <= 0) return true;
+  // Craft with an ephemeris first, then the rest, each in name order.
+  std::vector<SpacecraftEntry> rest;
+  int ok_count = 0;
+  bool ok = eachSpacecraft(
+      [&](const SpacecraftEntry &s) {
+        if (targets::normalizeName(s.name).indexOf(needle) < 0 && targets::normalizeName(s.designation) != needle &&
+            s.id != query)
+          return true;
+        if (s.ephem == Ephem::Ok) {
+          out.push_back(s);
+          ok_count++;
+        } else if ((int)rest.size() < limit) {
+          rest.push_back(s);
+        }
+        return ok_count < limit;
+      },
+      err);
+  if (!ok) return false;
+  for (auto &s : rest)
+    if ((int)out.size() < limit) out.push_back(s);
   return true;
 }
 
 bool findSpacecraft(const String &id, SpacecraftEntry &out, String &err) {
-  if (!loadSpacecraft(err)) return false;
-  Lock l(mu);
-  for (auto &s : sc_index)
-    if (s.id == id) {
-      out = s;
-      return true;
-    }
-  err = "spacecraft " + id + " isn't on the data site";
-  return false;
+  bool found = false;
+  bool ok = eachSpacecraft(
+      [&](const SpacecraftEntry &s) {
+        if (s.id != id) return true;
+        out = s;
+        found = true;
+        return false;
+      },
+      err);
+  if (ok && !found) err = "spacecraft " + id + " isn't on the data site";
+  return ok && found;
 }
 
-bool ephemeris(const String &id, std::vector<GeoSample> &out, size_t max_samples, String &err) {
-  out.clear();
+bool ephemeris(const String &id, size_t max_samples, const std::function<void(const GeoSample &)> &onSample,
+               String &err) {
   double now = net::nowUnix();
   GeoSample before{};
   bool have_before = false;
+  size_t count = 0;
   int code = net::getLines(
       url("spacecraft/" + id + ".csv"),
       [&](const String &line) {
@@ -274,9 +291,12 @@ bool ephemeris(const String &id, std::vector<GeoSample> &out, size_t max_samples
           have_before = true;
           return true;
         }
-        if (out.empty() && have_before) out.push_back(before);
-        out.push_back(s);
-        return out.size() < max_samples;
+        if (count == 0 && have_before) {
+          onSample(before);
+          count++;
+        }
+        onSample(s);
+        return ++count < max_samples;
       },
       err, 20000, ca());
   if (code == 404) {
@@ -284,7 +304,7 @@ bool ephemeris(const String &id, std::vector<GeoSample> &out, size_t max_samples
     return false;
   }
   if (code != 200) return false;
-  if (out.size() < 2) {
+  if (count < 2) {
     err = "the data site's ephemeris for " + id + " has run out";
     return false;
   }

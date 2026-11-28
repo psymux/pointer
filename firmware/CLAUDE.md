@@ -8,8 +8,8 @@ Arduino framework, built with PlatformIO. Repo: github.com/psymux/pointer (this 
 
 - `src/astro.*`: time, precession, RA/Dec→az/alt, Sun/Moon/planets (Schlyter elements). Checked against skyfield/DE421 at 2025, 2026 and 2030 dates: ≤2.7′ for the Moon, ≤1′ for everything else (one servo count = 5.3′).
 - `src/targets.*`: search/resolve/position for every kind, mirroring `opi/pointer_targets.py`. Satellites: Celestrak TLE + SGP4 (`hopperpop/Sgp4`; matches skyfield to 0.03′). Spacecraft: the data site's geocentric J2000 ephemeris, precessed, moved to our site (`astro::topocentric`) and turned to az/alt (checked against Horizons topocentric: ≤0.8′ for LRO, SOHO, Voyager 1, Europa Clipper); fallback: Horizons OBSERVER table for our site, 24 h at 5 min. Interpolated, cached by SPK id.
-- `src/datasite.*`: the data site (github.com/psymux/pointer-data, formats in its FORMAT.md; URL `config.data_url`, `data.url` in `/config.json`, empty = off). Manifest polled hourly (5 min after a failure); used while its TLEs are under 24 h old (`datasite::fresh()`), else everything goes to Celestrak/Horizons directly. TLS checked against the roots in `src/data_certs.h` (ISRG X1/X2, DigiCert G2, USERTrust RSA/ECC).
-- `src/tle.*`: TLE cache, RAM + `/tle/<catnr>.txt`, 6 h TTL (or as new as the data site's), stale copy used if a fetch fails. From the site's 100-object files: one fetch refreshes every wanted TLE in the file. Celestrak directly for objects the site lacks.
+- `src/datasite.*`: the data site (github.com/psymux/pointer-data, formats in its FORMAT.md; URL `config.data_url`, `data.url` in `/config.json`, empty = off). Manifest polled hourly (5 min after a failure); used while its TLEs are under 24 h old (`datasite::fresh()`), else everything goes to Celestrak/Horizons directly. TLS checked against the roots in `src/data_certs.h` (ISRG X1/X2 only: each extra root costs heap on every connection).
+- `src/tle.*`: TLE cache: RAM (capped at 32) + `/tle/store.bin` (fixed-size records, file kept open, catnr→record index in RAM; old `/tle/<catnr>.txt` files are migrated once). 6 h TTL (or as new as the data site's), stale copy used if a fetch fails. From the site's 100-object files: one fetch refreshes every wanted TLE in the file. An object a fresh site lacks is treated as having no TLE (no Celestrak call). Failed Celestrak lookups are remembered for 24 h in `/tle/failed.txt`, across reboots.
 - `src/tracker.*`: active target, lists (`/lists/<id>.json`; no file = the default list), horizon mode (`/horizon.txt`), resume after reboot (`/active.json`). Tracking task: 4 Hz, sends a move only when a goal tick changes (and every 5 s). Fetch task: data site manifest poll, TLE refresh (one file per 2 s from the site, one TLE per 8 s from Celestrak), spacecraft prefetch for list items, horizon picks, resume.
 - `src/pointer.*`: az/alt ↔ ticks from `config.servo` (same fields as `opi/pointer_config.json`).
 - `src/web.*` + `web/index.html`: the opi page, adapted, and the same JSON API, plus `/api/settings`, `/api/settings/observer`, `/api/calibration/limits`, `/api/wifi`, `/api/wifi/scan`. `tools/embed_web.py` gzips the page into `src/web_index.h` at build time (generated: don't edit).
@@ -19,12 +19,12 @@ Arduino framework, built with PlatformIO. Repo: github.com/psymux/pointer (this 
 
 ## Build, flash, monitor
 
-- Build + flash: `pio run -e tdisplay -t upload`
+- Build + flash: `pio run -e tdisplay -t upload`. When its output is redirected or piped (as from Claude's shell), set `PYTHONIOENCODING=utf-8 PYTHONUTF8=1` first: esptool's progress bar otherwise crashes on the Windows code page right after erasing, leaving the board blank and the upload hung.
 - Serial monitor: `pio device monitor -e tdisplay` (115200 baud)
 - After any change, build, flash and read the serial output to check it before saying it works.
-- Monitor commands (full list at the top of `src/main.cpp`): `status`, `watch`, `scan`, `info`, `regs`, `torque 0|1`, `az|el <0-4095>` (raw move, stops tracking), `wifi SSID PASSWORD`, `data` (data site status), `pos <unix|now> <kind> <query>` (position of a target at a time: use it to check against skyfield), `time`, `reboot`.
+- Monitor commands (full list at the top of `src/main.cpp`): `status`, `watch`, `scan`, `info`, `regs`, `torque 0|1`, `az|el <0-4095>` (raw move, stops tracking), `wifi SSID PASSWORD`, `data` (data site status), `fetchtest [N]` (N pinned + N unchecked fetches of the site's manifest), `pos <unix|now> <kind> <query>` (position of a target at a time: use it to check against skyfield), `time`, `reboot`.
 - Status line per axis: position, voltage, load %, current mA, status byte (0x20 = overload).
-- Shared serial: `tools/serial_bridge.py` holds COM5, logs to `.pio/serial.log` and sends lines appended to `.pio/serial_in.txt`. Watch with `Get-Content -Wait .pio\serial.log -Tail 30`. Stop it before uploading.
+- Shared serial: `tools/serial_bridge.py` holds COM5, logs to `.pio/serial.log` and sends lines appended to `.pio/serial_in.txt`. Watch with `Get-Content -Wait .pio\serial.log -Tail 30`. Stop it before uploading. Run it with PlatformIO's Python (`~/.platformio/penv/Scripts/python.exe tools/serial_bridge.py`): the system Python has no pyserial.
 - On this network the board is at http://192.168.0.201/ (http://pointer.local/), Wi-Fi "Deep Space Network".
 - Git Bash rewrites `/api/...` arguments into Windows paths: set `MSYS_NO_PATHCONV=1` when passing API paths to scripts.
 
@@ -50,7 +50,8 @@ Arduino framework, built with PlatformIO. Repo: github.com/psymux/pointer (this 
 
 - Firmware builds cleanly for both envs on Arduino-ESP32 core 4.0.0 (pioarduino stable). App is ~1.5 MB, so it uses `default_16MB.csv` (this T-Display has 16 MB flash).
 - Working on hardware (28 Nov 2026): Wi-Fi + setup AP, NTP, web UI/API, search of every kind, tracking (Vega, Voyager 1, ISS), presets, Electron list, horizon mode, resume after reboot. ~144 KB heap free while tracking, low-water ~90 KB.
-- Data site (28 Nov 2026): firmware switched to it, builds for both envs, spacecraft maths checked offline against Horizons. **Not yet run on hardware**: check the `data` command, TLS to github.io (heap!), search with launch dates, the Electron list refresh, and a spacecraft from the site.
+- Data site (28 Nov 2026), on hardware: manifest, search of every kind with launch dates, tracking LRO / Voyager 1 / Europa Clipper from the site (≤0.9′ from Horizons topocentric live), Electron list (120/128 positioned; the 8 others are classified USA payloads and CAPSTONE), list status 1.8 s. No Celestrak or Horizons calls while the site is fresh. ~140 KB heap free after boot, low-water ~47 KB.
+- **Celestrak blocked this network (28 Nov 2026)**: connections time out, from the board and the PC (same public IP), after a few reboots' worth of repeated lookups for classified objects. The data site is unaffected (GitHub fetches it). Don't add code that asks Celestrak for the same object repeatedly.
 - Not yet done: calibration on a real mounted pointer, the second (elevation) servo, buttons, Space-Track fallback, the T-Display-S3 LCD, e-ink.
 - Known: azimuth is one turn (0-4095) in STS position mode, unlike opi's multi-turn Dynamixel base, so a move across the encoder seam goes the long way round. At 9 V the servo stops 3-5 counts short of a goal.
 - First run on hardware (28 Nov 2026, tdisplay): boots and prints `AZ: servo ID 1 on GPIO25`, `EL: no servo found on GPIO26`.
@@ -72,6 +73,9 @@ Arduino framework, built with PlatformIO. Repo: github.com/psymux/pointer (this 
 - No Waveshare Bus Servo Adapter needed. If one is ever used, don't use `EchoSTS` with it.
 
 ## Rules and gotchas
+
+- Heap on the classic ESP32 is the limit: a TLS session needs ~70 KB (two ~16 KB buffers), so `net` runs one request at a time (background fetches give way to web requests), and nothing big may be held while fetching. Don't build large JSON replies whole: stream them (`listStatus` sends ~2 KB chunks). Out of memory shows up as `abort()` from `operator new`, or TLS `-141` (`PSA_ERROR_INSUFFICIENT_MEMORY`) / `-9984` (X509 verify failed); a pinned connection that fails before replying is retried once. Decode crashes with `xtensa-esp32-elf-addr2line -pfiaC -e .pio/build/tdisplay/firmware.elf <addresses>`.
+- ArduinoJson 7's `serializeJson(doc, someString)` replaces the String's contents; it doesn't append.
 
 - Never call `pinMode()` on a servo pin: it detaches the UART.
 - The UART hears its own transmissions on a one-wire bus. `EchoSTS` discards that echo before each read. Don't use `EchoSTS` with an adapter board that has no echo: it would swallow the real reply.

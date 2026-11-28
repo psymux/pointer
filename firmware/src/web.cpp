@@ -161,27 +161,45 @@ static void handleActiveTarget() {
 
 // ------------------------------------------------------------------- lists
 
+// Streamed one item at a time: the 128-item Electron list as one document
+// (~40 KB) plus its serialised copy (~40 KB more) ran the heap out.
 static void listStatus(const String &id) {
   auto items = tracker::listItems(id);
   double now = net::nowUnix();
   astro::Observer obs = targets::observer();
-  JsonDocument doc;
-  JsonArray arr = doc["items"].to<JsonArray>();
+  noCache();
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "application/json", "");
+  // Batched into ~2 KB chunks: one small chunk per item waited on TCP acks.
+  String batch = "{\"items\":[";
+  bool first = true;
   for (auto &it : items) {
-    JsonObject o = arr.add<JsonObject>();
+    JsonDocument doc;
+    JsonObject o = doc.to<JsonObject>();
     o["name"] = it.name;
     it.spec.toJson(o["spec"].to<JsonObject>());
     if (!net::timeValid()) {
       o["error"] = "Clock not set yet";
-      continue;
+    } else {
+      String err;
+      auto t = targets::resolveOffline(it.spec, err);
+      TargetState st;
+      if (t && t->stateAt(now, obs, st, err)) st.toJson(o["state"].to<JsonObject>());
+      else o["error"] = err;
     }
-    String err;
-    auto t = targets::resolveOffline(it.spec, err);
-    TargetState st;
-    if (t && t->stateAt(now, obs, st, err)) st.toJson(o["state"].to<JsonObject>());
-    else o["error"] = err;
+    if (!first) batch += ',';
+    first = false;
+    String item;  // serializeJson replaces a String's contents, so not into batch
+    serializeJson(doc, item);
+    batch += item;
+    if (batch.length() > 2048) {
+      server.sendContent(batch);
+      batch = "";
+    }
   }
-  sendJson(200, doc);
+  batch += "]}";
+  server.sendContent(batch);
+  server.sendContent("");  // end of the chunked reply
 }
 
 static void handleLists(const std::vector<String> &seg) {
