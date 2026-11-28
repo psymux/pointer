@@ -155,13 +155,28 @@ class SatelliteTarget : public Target {
   bool needsRefresh(double unix) override { return tle.fetched && unix - tle.fetched > tle::TTL_SECONDS; }
 };
 
-// Samples kept from a data-site ephemeris: 7 days hourly, 33 h at 10 min,
-// 6.6 h at 2 min (32 bytes each). Refetched when 2 h are left.
+// Samples kept from a data-site ephemeris: the next 26 h (refetched when 2 h
+// are left, so about daily), at most 200: 27 hourly samples for a distant
+// craft, 157 at 10 min, 200 (6.6 h) at 2 min. 16 bytes each. Every cached
+// spacecraft holds these, and the classic ESP32's heap is short: at 32 bytes
+// and up to 7 days each, a few cached craft left too little for a TLS
+// handshake.
 constexpr size_t SITE_MAX_SAMPLES = 200;
+constexpr double SITE_WINDOW_S = 26 * 3600;
 
 struct EphemSample {
-  double unix;
-  float az, alt, ra, dec, dist_au;
+  float t;         // seconds after EphemData::t0 (a float is exact to ~8 ms over a day)
+  float lon, lat;  // RA/Dec (geocentric, J2000) or az/alt (Horizons for our site)
+  float dist_au;
+};
+struct EphemData {
+  double t0 = 0;  // unix time of the first sample
+  std::vector<EphemSample> s;
+  void add(double unix, float lon, float lat, float dist) {
+    if (s.empty()) t0 = unix;
+    s.push_back({(float)(unix - t0), lon, lat, dist});
+  }
+  double unixAt(size_t i) const { return t0 + s[i].t; }
 };
 
 // Interpolated spacecraft ephemeris, from one of two sources:
@@ -175,27 +190,27 @@ class SpacecraftTarget : public Target {
   bool geocentric = false;
   // Read-only once built, and shared by every copy of this target (the cache
   // hands out copies), so a copy doesn't need another few KB of heap.
-  std::shared_ptr<const std::vector<EphemSample>> data;
+  std::shared_ptr<const EphemData> data;
   bool stateAt(double unix, const astro::Observer &obs, TargetState &out, String &err) override {
-    static const std::vector<EphemSample> none;
-    const std::vector<EphemSample> &samples = data ? *data : none;
-    if (samples.size() < 2 || unix < samples.front().unix || unix > samples.back().unix) {
+    size_t n = data ? data->s.size() : 0;
+    if (n < 2 || unix < data->unixAt(0) || unix > data->unixAt(n - 1)) {
       err = "The ephemeris doesn't cover now; refreshing";
       return false;
     }
+    const auto &s = data->s;
+    float t = (float)(unix - data->t0);
     size_t i = 1;
-    while (i < samples.size() - 1 && samples[i].unix < unix) i++;
-    const EphemSample &a = samples[i - 1], &b = samples[i];
-    double f = (unix - a.unix) / (b.unix - a.unix);
-    auto lerp = [&](float x, float y) { return x + (y - x) * f; };
+    while (i < n - 1 && s[i].t < t) i++;
+    const EphemSample &a = s[i - 1], &b = s[i];
+    double f = (t - a.t) / (b.t - a.t);
+    double lon = astro::wrap360(a.lon + astro::wrap180(b.lon - a.lon) * f);
+    double lat = a.lat + (b.lat - a.lat) * f;
+    double dist = a.dist_au + (b.dist_au - a.dist_au) * f;
     out.kind = kind;
     out.display_name = display_name;
-    double ra = astro::wrap360(a.ra + astro::wrap180(b.ra - a.ra) * f);
-    double dec = lerp(a.dec, b.dec);
-    double dist = lerp(a.dist_au, b.dist_au);
     if (geocentric) {
       double jd = astro::julianDate(unix);
-      astro::Equatorial eq = astro::precessFromJ2000(ra, dec, jd);
+      astro::Equatorial eq = astro::precessFromJ2000(lon, lat, jd);
       eq.distance = dist;
       eq = astro::topocentric(eq, obs, jd);
       astro::Horizontal h = astro::toHorizontal(eq, obs, jd);
@@ -204,11 +219,11 @@ class SpacecraftTarget : public Target {
       out.ra_deg = eq.ra_deg;
       out.dec_deg = eq.dec_deg;
       out.distance = eq.distance;
-    } else {
-      out.az_deg = astro::wrap360(a.az + astro::wrap180(b.az - a.az) * f);
-      out.alt_deg = lerp(a.alt, b.alt);
-      out.ra_deg = ra;
-      out.dec_deg = dec;
+    } else {  // Horizons az/alt for our site
+      out.az_deg = lon;
+      out.alt_deg = lat;
+      out.ra_deg = NAN;
+      out.dec_deg = NAN;
       out.distance = dist;
     }
     out.distance_unit = "AU";
@@ -216,7 +231,7 @@ class SpacecraftTarget : public Target {
     return true;
   }
   bool needsRefresh(double unix) override {
-    return !data || data->size() < 2 || data->back().unix - unix < 2 * 3600;
+    return !data || data->s.size() < 2 || data->unixAt(data->s.size() - 1) - unix < 2 * 3600;
   }
 };
 
@@ -602,23 +617,24 @@ std::shared_ptr<Target> resolveSpacecraft(const TargetSpec &spec, String &err) {
   target->kind = "spacecraft";
   target->display_name = name;
   target->spkid = id;
-  auto keep = [&](std::vector<EphemSample> &&v) {
-    target->data = std::make_shared<const std::vector<EphemSample>>(std::move(v));
+  auto keep = [&](EphemData &&d) {
+    d.s.shrink_to_fit();  // give back what was reserved but not used
+    target->data = std::make_shared<const EphemData>(std::move(d));
     std::lock_guard<std::mutex> l(spacecraft_mu);
     spacecraft_cache[id] = std::make_shared<SpacecraftTarget>(*target);  // shares the samples
     return target;
   };
   if (datasite::fresh()) {
     // Reserved before connecting, while the heap isn't yet split up by TLS.
-    std::vector<EphemSample> v;
-    v.reserve(SITE_MAX_SAMPLES);
+    EphemData d;
+    d.s.reserve(SITE_MAX_SAMPLES);
     String e;
     bool ok = datasite::ephemeris(id, SITE_MAX_SAMPLES, [&](const datasite::GeoSample &g) {
-      v.push_back({g.unix, 0, 0, g.ra_deg, g.dec_deg, g.dist_au});
+      if (d.s.empty() || g.unix - d.t0 <= SITE_WINDOW_S) d.add(g.unix, g.ra_deg, g.dec_deg, g.dist_au);
     }, e);
-    if (ok) {
+    if (ok && d.s.size() >= 2) {
       target->geocentric = true;
-      return keep(std::move(v));
+      return keep(std::move(d));
     }
     if (e == "no ephemeris") {
       // The site checks Horizons daily, so asking it directly won't help.
@@ -647,8 +663,8 @@ std::shared_ptr<Target> resolveSpacecraft(const TargetSpec &spec, String &err) {
                "&STOP_TIME=" + net::urlEncode("'" + isoMinute(stop) + "'") +
                "&STEP_SIZE=" + net::urlEncode("'5 min'") + "&QUANTITIES=" + net::urlEncode("'1,4,20'") +
                "&CSV_FORMAT=YES&ANG_FORMAT=DEG&CAL_FORMAT=JD&EXTRA_PREC=NO";
-  std::vector<EphemSample> v;
-  v.reserve(24 * 12 + 1);
+  EphemData v;
+  v.s.reserve(24 * 12 + 1);
   bool in_table = false;
   String e;
   // Rows: JDUT, sun flag, moon flag, RA, DEC, Azi, Elev, delta, deldot,
@@ -670,8 +686,7 @@ std::shared_ptr<Target> resolveSpacecraft(const TargetSpec &spec, String &err) {
         // Az/El are "n.a." when Horizons can't compute them; skip those rows.
         if (col < 8 || f[5] == "n.a." || f[6] == "n.a.") return true;
         double jd = strtod(f[0].c_str(), nullptr);
-        v.push_back({(jd - 2440587.5) * 86400.0, f[5].toFloat(), f[6].toFloat(), f[3].toFloat(), f[4].toFloat(),
-                     f[7].toFloat()});
+        v.add((jd - 2440587.5) * 86400.0, f[5].toFloat(), f[6].toFloat(), f[7].toFloat());  // az, alt, AU
         return true;
       },
       e, 30000);
@@ -679,7 +694,7 @@ std::shared_ptr<Target> resolveSpacecraft(const TargetSpec &spec, String &err) {
     err = "Horizons: " + e;
     return nullptr;
   }
-  if (v.size() < 2) {
+  if (v.s.size() < 2) {
     err = "Horizons returned no ephemeris samples for " + name + ".";
     return nullptr;
   }

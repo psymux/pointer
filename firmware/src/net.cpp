@@ -220,11 +220,18 @@ static int withGet(const String &url, const char *root_ca, uint32_t timeout_ms, 
     if (code != HTTP_CODE_OK) {
       err = code > 0 ? "HTTP " + String(code) : http.errorToString(code);
       // A refused certificate shows up only as a failed connection; say so.
-      char buf[96];
-      if (code < 0 && client.lastError(buf, sizeof buf) && buf[0]) {
-        err += String(" (TLS: ") + buf + ")";
-        Serial.printf("net: TLS failed (try %d) with %lu bytes free, largest block %lu: %s\n", attempt + 1,
-                      (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMaxAllocHeap(), err.c_str());
+      char buf[96] = "";
+      int tls_code = code < 0 ? client.lastError(buf, sizeof buf) : 0;
+      if (tls_code) {
+        Serial.printf("net: TLS failed (try %d, %d: %s) with %lu bytes free, largest block %lu: %s\n", attempt + 1,
+                      tls_code, buf, (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMaxAllocHeap(),
+                      url.c_str());
+        // -141 is PSA_ERROR_INSUFFICIENT_MEMORY; mbedTLS 4 reports the same
+        // shortage as "UNKNOWN ERROR CODE (0080) : (000D)" or "(3B00)". Say
+        // what it means rather than the codes.
+        bool no_memory = tls_code == -141 || strstr(buf, "(0080)") || strstr(buf, "(3B00)");
+        err = no_memory ? String("not enough memory for a secure connection just now; try again in a moment")
+                        : err + " (TLS: " + buf + ")";
       }
       http.end();
       if (code < 0 && attempt == 0) {  // no reply at all: try once more
