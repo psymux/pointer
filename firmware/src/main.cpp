@@ -1,208 +1,185 @@
-// Pointer – first bring-up: two STS3215s, each on its own one-wire UART.
+// Pointer firmware: aims a 2-axis STS3215 pointer at satellites, planets,
+// spacecraft, stars, constellations and deep-sky objects, with a web UI.
 //
-// Each servo gets its own UART and ONE GPIO (RX and TX on the same pin).
-// The Arduino-ESP32 core switches that pin to open-drain automatically,
-// so no series resistor is needed. Because each servo has its own bus,
-// both can stay at the factory ID; the ID is auto-detected at boot.
+// Modules: astro (positions), targets (search/resolve), tle (TLE cache),
+// tracker (active target + lists, own task), pointer (calibration), servos,
+// net (Wi-Fi/NTP/HTTPS), web (UI + JSON API), display (status screen).
 //
-// Wiring, per servo:
-//   GPIO ------------+---- servo data pin
-//                    |
-//   3V3 --[1-2.2 kΩ]-+     pull-up (required by one-wire mode)
-//   GND ----------------- servo supply GND
-//
-//   original T-Display: azimuth GPIO25, elevation GPIO26
-//   T-Display-S3:       azimuth GPIO10, elevation GPIO11
-//
-// Never call pinMode() on a servo pin: it detaches the UART.
-//
-// On a one-wire bus the UART hears its own transmissions ("echo").
-// EchoSTS throws that echo away before reading each reply.
-//
-// Serial monitor (115200):
-//   scan        re-detect both servos
-//   info        show the registers that can block a move (mode, torque, limits)
-//   torque 0|1  switch torque off/on (off then on clears an overload alarm)
-//   az P        move azimuth servo to position P (0–4095)
-//   el P        move elevation servo to position P (0–4095)
+// Serial monitor (115200), for bring-up and debugging:
+//   status              one line per servo: position, voltage, load, current, status
+//   watch               toggle that status line every 300 ms
+//   scan                re-detect both servos
+//   info                registers that can block a move (mode, torque, limits)
+//   regs                raw dump of the azimuth servo's registers 0-79
+//   torque 0|1          switch torque off/on (off then on clears an overload alarm)
+//   az P / el P         move a servo to raw position P (0-4095); stops tracking
+//   wifi SSID PASSWORD  save Wi-Fi credentials and join (PASSWORD may be empty)
+//   pos T KIND QUERY    print az/alt of a target at unix time T (or "now"),
+//                       e.g. "pos now solar-system mars", "pos 1764300000 star Sirius"
+//   time                show the clock
+//   reboot              restart the board
 
 #include <Arduino.h>
-#include <SCServo.h>
+#include <LittleFS.h>
+
+#include "board.h"
+#include "config.h"
+#include "display.h"
+#include "net.h"
+#include "servos.h"
+#include "targets.h"
+#include "tracker.h"
+#include "web.h"
 
 // One-wire UART (RX and TX on the same GPIO) arrived in Arduino-ESP32 3.3.11.
 // On an older core the servos would silently never answer, so fail the build.
-#if !defined(ESP_ARDUINO_VERSION_VAL) || \
-    ESP_ARDUINO_VERSION < ESP_ARDUINO_VERSION_VAL(3, 3, 11)
+#if !defined(ESP_ARDUINO_VERSION_VAL) || ESP_ARDUINO_VERSION < ESP_ARDUINO_VERSION_VAL(3, 3, 11)
 #error "Arduino-ESP32 core >= 3.3.11 needed for one-wire UART: switch platform in platformio.ini"
 #endif
 
-#if defined(BOARD_TDISPLAY_ORIGINAL)
-constexpr int AZ_PIN = 25;
-constexpr int EL_PIN = 26;
-constexpr int LCD_POWER = -1;  // not needed on this board
-#else
-constexpr int AZ_PIN = 10;
-constexpr int EL_PIN = 11;
-constexpr int LCD_POWER = 15;  // T-Display-S3 peripheral power enable
-#endif
+static bool watching = false;
 
-constexpr uint32_t SERVO_BAUD = 1000000;  // STS3215 factory default
-
-class EchoSTS : public SMS_STS {
- protected:
-  size_t echo = 0;  // bytes sent whose echo hasn't been read back yet
-
-  int writeSCS(unsigned char *d, int n) override {
-    echo += n;
-    return SMS_STS::writeSCS(d, n);
-  }
-  int writeSCS(unsigned char b) override {
-    echo += 1;
-    return SMS_STS::writeSCS(b);
-  }
-  void dropEcho() {
-    if (echo) {
-      SMS_STS::readSCS(nullptr, echo);  // read and discard our own bytes
-      echo = 0;
+static void printStatus() {
+  tracker::Guard g;
+  for (Axis *a : {&azAxis, &elAxis}) {
+    if (!a->present()) {
+      Serial.printf("%s: --            ", a->name);
+      continue;
     }
+    ServoStatus s = a->readStatus();
+    if (!s.present) Serial.printf("%s: no reply      ", a->name);
+    else
+      Serial.printf("%s: %4d  %.1f V  load %5.1f%%  %4d mA  st 0x%02X   ", a->name, s.position, s.voltage, s.load_pct,
+                    s.current_ma, s.status);
   }
-  int readSCS(unsigned char *d, int n) override {
-    dropEcho();
-    return SMS_STS::readSCS(d, n);
-  }
-  void rFlushSCS() override {
-    dropEcho();
-    SMS_STS::rFlushSCS();
-  }
-};
-
-struct Axis {
-  const char *name;
-  HardwareSerial &port;
-  int pin;
-  EchoSTS bus;
-  int id = -1;  // detected servo ID, -1 = not found
-
-  void begin() {
-    port.begin(SERVO_BAUD, SERIAL_8N1, pin, pin);  // same pin -> one-wire mode
-    delay(10);
-    while (port.read() != -1) {}  // drain any start-up glitches
-    bus.pSerial = &port;
-    bus.IOTimeOut = 5;  // ms; short so scans are quick
-  }
-
-  void detect() {
-    id = -1;
-    for (int candidate = 0; candidate <= 20; candidate++) {
-      if (bus.Ping(candidate) != -1) {
-        id = candidate;
-        break;
-      }
-    }
-    if (id >= 0) Serial.printf("%s: servo ID %d on GPIO%d\n", name, id, pin);
-    else Serial.printf("%s: no servo found on GPIO%d\n", name, pin);
-  }
-
-  void moveTo(int pos) {
-    if (id < 0) { Serial.printf("%s: no servo\n", name); return; }
-    pos = constrain(pos, 0, 4095);
-    int ack = bus.WritePosEx(id, pos, 1500, 50);
-    Serial.printf("%s: move to %d -> %s, error 0x%02X\n", name, pos,
-                  ack ? "ack" : "NO ACK", bus.Error);
-  }
-
-  // Dump the registers that can stop a position move.
-  void info() {
-    if (id < 0) { Serial.printf("%s: no servo\n", name); return; }
-    Serial.printf("%s: mode %d, torque %d, torque limit %d, angle %d-%d, "
-                  "lock %d, goal %d, moving %d\n", name,
-                  bus.readByte(id, SMS_STS_MODE),
-                  bus.readByte(id, SMS_STS_TORQUE_ENABLE),
-                  bus.readWord(id, SMS_STS_TORQUE_LIMIT_L),
-                  bus.readWord(id, SMS_STS_MIN_ANGLE_LIMIT_L),
-                  bus.readWord(id, SMS_STS_MAX_ANGLE_LIMIT_L),
-                  bus.readByte(id, SMS_STS_LOCK),
-                  bus.readWord(id, SMS_STS_GOAL_POSITION_L),
-                  bus.readByte(id, SMS_STS_MOVING));
-    // Protection settings (EEPROM 13-20) and live status (65).
-    Serial.printf("%s: max temp %d C, voltage limits %.1f-%.1f V, unload mask 0x%02X, "
-                  "LED alarm mask 0x%02X, status 0x%02X, now %.1f V %d C\n", name,
-                  bus.readByte(id, 13),
-                  bus.readByte(id, 15) / 10.0, bus.readByte(id, 14) / 10.0,
-                  bus.readByte(id, 19), bus.readByte(id, 20),
-                  bus.readByte(id, 65),
-                  bus.readByte(id, SMS_STS_PRESENT_VOLTAGE) / 10.0,
-                  bus.readByte(id, SMS_STS_PRESENT_TEMPERATURE));
-  }
-
-  void print() {
-    if (id < 0) { Serial.printf("%s: --            ", name); return; }
-    int pos = bus.ReadPos(id);
-    int v = bus.ReadVoltage(id);  // units of 0.1 V
-    int load = bus.ReadLoad(id);  // 0.1 % of max drive, signed
-    int ma = bus.ReadCurrent(id) * 6.5;  // 6.5 mA per unit
-    int status = bus.readByte(id, 65);
-    if (pos == -1) Serial.printf("%s: no reply      ", name);
-    else Serial.printf("%s: %4d  %.1f V  load %5.1f%%  %4d mA  st 0x%02X   ", name,
-                       pos, v / 10.0, load / 10.0, ma, status);
-  }
-};
-
-Axis az{"AZ", Serial1, AZ_PIN};
-Axis el{"EL", Serial2, EL_PIN};
-
-void setup() {
-  if (LCD_POWER >= 0) {
-    pinMode(LCD_POWER, OUTPUT);
-    digitalWrite(LCD_POWER, HIGH);
-  }
-
-  Serial.begin(115200);
-  delay(2000);  // give the serial monitor time to attach
-#ifdef ESP_ARDUINO_VERSION_STR
-  Serial.printf("Arduino-ESP32 core %s\n", ESP_ARDUINO_VERSION_STR);
-#endif
-
-  az.begin();
-  el.begin();
-  az.detect();
-  el.detect();
+  Serial.println();
 }
 
-void handleCommand(String cmd) {
+static void printPosition(const String &args) {
+  // pos T KIND QUERY
+  int s1 = args.indexOf(' ');
+  int s2 = s1 < 0 ? -1 : args.indexOf(' ', s1 + 1);
+  if (s2 < 0) {
+    Serial.println("usage: pos <unix|now> <kind> <query>");
+    return;
+  }
+  String when = args.substring(0, s1);
+  TargetSpec spec;
+  spec.kind = args.substring(s1 + 1, s2);
+  spec.query = args.substring(s2 + 1);
+  double t = when == "now" ? net::nowUnix() : strtod(when.c_str(), nullptr);
+  String err;
+  auto target = targets::resolve(spec, err);
+  TargetState st;
+  if (!target || !target->stateAt(t, targets::observer(), st, err)) {
+    Serial.printf("pos: %s\n", err.c_str());
+    return;
+  }
+  Serial.printf("pos %.0f %s: az %.4f alt %.4f ra %.4f dec %.4f dist %.6f %s\n", t, st.display_name.c_str(), st.az_deg,
+                st.alt_deg, st.ra_deg, st.dec_deg, st.distance, st.distance_unit ? st.distance_unit : "");
+}
+
+static void handleCommand(String cmd) {
   cmd.trim();
-  if (cmd == "scan") {
-    az.detect();
-    el.detect();
+  if (cmd == "status") {
+    printStatus();
+  } else if (cmd == "watch") {
+    watching = !watching;
+  } else if (cmd == "scan") {
+    tracker::Guard g;
+    azAxis.detect();
+    elAxis.detect();
   } else if (cmd == "info") {
-    az.info();
-    el.info();
+    tracker::Guard g;
+    azAxis.printInfo();
+    elAxis.printInfo();
   } else if (cmd == "regs") {
-    // Raw dump of the servo's memory table, 16 bytes per row.
-    if (az.id < 0) { Serial.println("AZ: no servo"); return; }
+    tracker::Guard g;
+    if (!azAxis.present()) { Serial.println("AZ: no servo"); return; }
     for (int row = 0; row < 80; row += 16) {
       Serial.printf("%2d:", row);
-      for (int a = row; a < row + 16; a++) Serial.printf(" %3d", az.bus.readByte(az.id, a));
+      for (int a = row; a < row + 16; a++) Serial.printf(" %3d", azAxis.bus.readByte(azAxis.id, a));
       Serial.println();
     }
   } else if (cmd.startsWith("torque ")) {
-    // torque 0 / torque 1 on both axes; turning torque off then on clears an
-    // overload alarm (status bit 5), which otherwise unloads the motor.
-    int on = cmd.substring(7).toInt() ? 1 : 0;
-    if (az.id >= 0) az.bus.EnableTorque(az.id, on);
-    if (el.id >= 0) el.bus.EnableTorque(el.id, on);
+    bool on = cmd.substring(7).toInt() != 0;
+    tracker::setTorque(on);
     Serial.printf("torque %d\n", on);
-  } else if (cmd.startsWith("az ")) {
-    az.moveTo(cmd.substring(3).toInt());
-  } else if (cmd.startsWith("el ")) {
-    el.moveTo(cmd.substring(3).toInt());
+  } else if (cmd.startsWith("az ") || cmd.startsWith("el ")) {
+    // Raw move for bring-up: take over from tracking first.
+    tracker::clearTarget("Raw serial move");
+    Axis &a = cmd[0] == 'a' ? azAxis : elAxis;
+    tracker::Guard g;
+    int pos = constrain(cmd.substring(3).toInt(), 0, 4095);
+    bool ack = a.moveTo(pos, 1500);
+    Serial.printf("%s: move to %d -> %s, error 0x%02X\n", a.name, pos, ack ? "ack" : "NO ACK", a.bus.Error);
+  } else if (cmd.startsWith("wifi ")) {
+    String rest = cmd.substring(5);
+    int sp = rest.indexOf(' ');
+    String ssid = sp < 0 ? rest : rest.substring(0, sp);
+    String pass = sp < 0 ? "" : rest.substring(sp + 1);
+    net::setCredentials(ssid, pass);
+    Serial.printf("wifi: saved \"%s\", joining\n", ssid.c_str());
+  } else if (cmd.startsWith("pos ")) {
+    printPosition(cmd.substring(4));
+  } else if (cmd == "reboot") {
+    Serial.println("rebooting");
+    Serial.flush();
+    ESP.restart();
+  } else if (cmd == "time") {
+    time_t t = time(nullptr);
+    Serial.printf("time: %s (%s)\n", net::timeValid() ? "set" : "NOT set", ctime(&t));
+  } else if (cmd.length()) {
+    Serial.printf("unknown command '%s'\n", cmd.c_str());
   }
 }
 
+void setup() {
+  if (board::LCD_POWER >= 0) {
+    pinMode(board::LCD_POWER, OUTPUT);
+    digitalWrite(board::LCD_POWER, HIGH);
+  }
+  Serial.begin(115200);
+  delay(500);
+  Serial.printf("\nPointer firmware, Arduino-ESP32 core %s, built %s %s\n", ESP_ARDUINO_VERSION_STR, __DATE__, __TIME__);
+
+  if (!LittleFS.begin(true)) Serial.println("LittleFS: mount failed");  // true = format if unformatted
+  Serial.printf("config: %s\n", loadConfig() ? "loaded" : "defaults (no /config.json yet)");
+
+  servosBegin();
+  display::begin();
+  tracker::begin();
+  net::begin();
+  web::begin();
+}
+
 void loop() {
+  net::loop();
+  web::loop();
+  display::loop();
+
+  // A servo that wasn't there at boot may be plugged in (or powered) later.
+  static uint32_t last_detect = 0;
+  if (millis() - last_detect > 10000 && (!azAxis.present() || !elAxis.present())) {
+    last_detect = millis();
+    tracker::Guard g;
+    for (Axis *a : {&azAxis, &elAxis}) {
+      if (a->present()) continue;
+      for (int id = 0; id <= 20; id++)
+        if (a->bus.Ping(id) != -1) {
+          a->id = id;
+          Serial.printf("%s: servo ID %d appeared on GPIO%d\n", a->name, id, a->pin);
+          break;
+        }
+    }
+  }
+
+  static uint32_t last_watch = 0;
+  if (watching && millis() - last_watch > 300) {
+    last_watch = millis();
+    printStatus();
+  }
+
   if (Serial.available()) handleCommand(Serial.readStringUntil('\n'));
-  az.print();
-  el.print();
-  Serial.println();
-  delay(300);
+  delay(2);
 }
