@@ -33,7 +33,19 @@ String url(const String &path) {
   return base + path;
 }
 
-const char *ca() { return config.data_url.startsWith("https://") ? DATA_SITE_ROOT_CAS : nullptr; }
+// The site's certificate isn't checked by default (as for Celestrak and
+// Horizons): on the classic ESP32, one handshake that ran short of memory
+// left every later checked connection failing until a reboot (mbedTLS 4),
+// cutting the pointer off from the site. The data is public; the risk is a
+// party on the network path serving false positions. Build with
+// -D DATA_SITE_CHECK_CERT=1 to check against src/data_certs.h (worth trying
+// on the ESP32-S3, which has far more memory).
+#ifndef DATA_SITE_CHECK_CERT
+#define DATA_SITE_CHECK_CERT 0
+#endif
+const char *ca() {
+  return DATA_SITE_CHECK_CERT && config.data_url.startsWith("https://") ? DATA_SITE_ROOT_CAS : nullptr;
+}
 
 bool fetchManifest(String &err) {
   JsonDocument doc;
@@ -110,7 +122,7 @@ void fetchTest(int n) {
     for (int i = 0; i < n; i++) {
       String body, err;
       uint32_t t = millis();
-      int code = net::getText(url("manifest.json"), body, err, 4096, 15000, pinned ? ca() : nullptr);
+      int code = net::getText(url("manifest.json"), body, err, 4096, 15000, pinned ? DATA_SITE_ROOT_CAS : nullptr);
       uint32_t dt = millis() - t;
       total += dt;
       worst = max(worst, dt);

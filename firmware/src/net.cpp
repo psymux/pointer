@@ -196,9 +196,10 @@ static int withGet(const String &url, const char *root_ca, uint32_t timeout_ms, 
                       (unsigned long)(headers ? now - headers : 0), url.c_str());
     }
   } slow_log{url, t_start, t_locked, t_headers};
-  // A checked connection to the data site occasionally fails inside mbedTLS
-  // (about 1 in 30 on the classic ESP32, with the same chain that verifies
-  // every other time), so one that fails before any reply gets one retry.
+  // A TLS handshake occasionally fails inside mbedTLS for lack of memory
+  // (-141) on the classic ESP32 and works on the next try, so a connection
+  // that fails before any reply gets one retry. The retry goes through the
+  // rate limit too: for Celestrak or Horizons its minimum gap refuses it.
   for (int attempt = 0;; attempt++) {
     WiFiClientSecure client;
     if (root_ca) client.setCACert(root_ca);
@@ -220,15 +221,14 @@ static int withGet(const String &url, const char *root_ca, uint32_t timeout_ms, 
       err = code > 0 ? "HTTP " + String(code) : http.errorToString(code);
       // A refused certificate shows up only as a failed connection; say so.
       char buf[96];
-      bool tls_error = code < 0 && root_ca && client.lastError(buf, sizeof buf);
-      if (tls_error) {
+      if (code < 0 && client.lastError(buf, sizeof buf) && buf[0]) {
         err += String(" (TLS: ") + buf + ")";
         Serial.printf("net: TLS failed (try %d) with %lu bytes free, largest block %lu: %s\n", attempt + 1,
                       (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMaxAllocHeap(), err.c_str());
       }
       http.end();
-      if (tls_error && attempt == 0) {
-        delay(300);
+      if (code < 0 && attempt == 0) {  // no reply at all: try once more
+        delay(500);
         if (!ratelimit::allow(hostOf(url), err)) return RATE_LIMITED;  // the retry counts too
         continue;
       }
