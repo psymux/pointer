@@ -546,7 +546,7 @@ std::shared_ptr<Target> resolveKind(const TargetSpec &spec, bool allow_network, 
       auto it = spacecraft_cache.find(spec.identifier);
       // A copy: callers set ->spec, and the cached one is shared between tasks.
       if (it != spacecraft_cache.end()) return std::make_shared<SpacecraftTarget>(*it->second);
-      err = "Fetching the Horizons ephemeris…";
+      err = "Fetching the Horizons ephemeris...";
       return nullptr;
     }
     return resolveSpacecraft(spec, err);
