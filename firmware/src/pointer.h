@@ -44,10 +44,14 @@ constexpr float TICKS_PER_DEG = 4096.0f / 360.0f;
 
 // Work out the goal ticks for az/alt (trim, limits, calibration). Reads
 // both servos' previous goals, as the new ones depend on which turn they're on.
-PointCommand plan(float az_deg, float alt_deg);
+// The column takes the short way round. With unwind (a new target or a
+// manual move: a slew anyway), a column more than a turn from the servo's
+// zero goes whichever way heads back towards it, up to a turn further, so
+// the turn count stays small without ever interrupting a track.
+PointCommand plan(float az_deg, float alt_deg, bool unwind = false);
 // Send a planned command to the servos; sets c.sent.
 void send(PointCommand &c);
-// plan() + send().
+// plan(unwind) + send().
 PointCommand point(float az_deg, float alt_deg);
 // The direction the pointer aims at for these servo positions (0-4095 or
 // any turn; -1 = unknown: that axis is taken as at its reference).

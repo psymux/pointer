@@ -9,7 +9,8 @@ namespace pointer {
 
 // Keep the column within this many turns of the servo's zero, so goals stay
 // inside the servo's signed range (about +-8 turns) with room for the inner
-// servo, which follows it. Past it, the column unwinds a turn the long way.
+// servo, which follows it. Past it, the column unwinds a turn the long way,
+// even mid-track; plan(unwind) normally keeps it within a turn or two.
 static constexpr float MAX_OUTER_TURNS = 4;
 
 // Same rule as opi/main.py clamp_azimuth: a range of 360+ deg means no limit,
@@ -44,7 +45,7 @@ static float innerTurn() { return 4096.0f * config.servo.alt_gear; }
 // inner - c * outer: the inner shaft relative to the column, in ticks.
 static float relative(float outer, float inner) { return inner - config.servo.alt_coupling * outer; }
 
-PointCommand plan(float az_deg, float alt_deg) {
+PointCommand plan(float az_deg, float alt_deg, bool unwind) {
   const ServoConfig &s = config.servo;
   PointCommand c{};
   c.az_deg = az_deg;
@@ -69,6 +70,10 @@ PointCommand plan(float az_deg, float alt_deg) {
   float target_out = s.base_reference_ticks + outerPerDeg() * astro::wrap180(c.az_cmd_deg - s.base_reference_az_deg);
   float turn = outerTurn();
   float goal_out = from_out + nearest(target_out - from_out, turn);
+  // Slewing to something new anyway: if the column is over a turn out and
+  // the short way winds it further, go the other way round, back towards zero.
+  if (unwind && fabsf(from_out) > turn && (goal_out - from_out) * from_out > 0)
+    goal_out += from_out > 0 ? -turn : turn;
   float max_out = MAX_OUTER_TURNS * 4096.0f;
   while (goal_out > max_out) goal_out -= turn;
   while (goal_out < -max_out) goal_out += turn;
@@ -108,7 +113,7 @@ void send(PointCommand &c) {
 }
 
 PointCommand point(float az_deg, float alt_deg) {
-  PointCommand c = plan(az_deg, alt_deg);
+  PointCommand c = plan(az_deg, alt_deg, true);
   send(c);
   return c;
 }

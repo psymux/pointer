@@ -16,6 +16,7 @@
 //                       round from where it is; stops tracking.
 //                       az = outer servo (column), el = inner servo: moving
 //                       the outer one alone tilts the pointer too
+//   rotate              turn the screen 180 degrees (saved; reboots)
 //   stop                stop tracking and horizon mode (servos hold)
 //   rw az|el ADDR       read a servo register word
 //   wb|ww az|el ADDR V  write a servo register byte/word (EEPROM unlocked for ADDR < 40)
@@ -153,6 +154,12 @@ static void handleCommand(String cmd) {
     datasite::statusJson(doc.to<JsonObject>());
     serializeJson(doc, Serial);
     Serial.println();
+  } else if (cmd == "rotate") {
+    config.display_rotation = config.display_rotation == 1 ? 3 : 1;
+    saveConfig();
+    Serial.printf("rotate: screen rotation %d saved, rebooting\n", config.display_rotation);
+    delay(200);
+    ESP.restart();
   } else if (cmd == "stop") {
     // Stop tracking and horizon mode; the servos hold where they are.
     String err;

@@ -210,7 +210,8 @@ static void trackOnce() {
     // target doesn't keep the bus busy. Resend every 5 s anyway, in case a
     // servo was power-cycled or had its torque switched off.
     static uint32_t last_send = 0;
-    PointCommand c = pointer::plan(st.az_deg, st.alt_deg);
+    // The first move to a new target may unwind the column (pointer.h).
+    PointCommand c = pointer::plan(st.az_deg, st.alt_deg, !goals_sent);
     bool changed = !goals_sent || c.base_goal != snap.last_command.base_goal ||
                    c.alt_goal != snap.last_command.alt_goal;
     if (torque_off) {

@@ -36,7 +36,7 @@ struct Config {
   String wifi_ssid;
   String wifi_password;
   String hostname = "pointer";
-  int display_rotation = 1;  // Adafruit_GFX rotation, 1 or 3 for landscape
+  int display_rotation = 3;  // Adafruit_GFX rotation, 1 or 3 for landscape
   // Pre-fetched TLEs and ephemerides (github.com/psymux/pointer-data).
   // Empty: fetch from Celestrak and Horizons directly.
   String data_url = "https://psymux.github.io/pointer-data/v1/";
