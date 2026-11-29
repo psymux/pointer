@@ -5,23 +5,25 @@
 // turns a shaft running up inside the column, which drives the pointer's
 // horizontal axle through bevel gears (altitude). Altitude therefore follows
 // the inner shaft's turn *relative to the column*: turning the column alone
-// also tilts the pointer, unless the inner servo turns with it. So:
+// also tilts the pointer, unless the inner servo turns with it. In ticks
+// (D = ticks per degree):
 //
-//   outer = outer_ref + base_dir * az_gear * D * (az - az_ref)
-//   inner = inner_ref + alt_dir * alt_gear * D * (alt - alt_ref)
-//                     + alt_coupling * (outer - outer_ref)
+//   outer           = outer_ref + base_dir * az_gear * D * (az - az_ref)
+//   inner - c*outer = (inner_ref - c*outer_ref) + alt_dir * alt_gear * D * (alt - alt_ref)
 //
-// D = ticks per degree, alt_coupling = inner ticks per outer tick that keep
-// the pointer still (-1 for one 1:1 spur mesh between a servo and its shaft).
+// c = alt_coupling, inner ticks per outer tick that keep the pointer still
+// (-1 for one 1:1 spur mesh between a servo and its shaft).
 //
-// Each STS3215 covers one turn (0-4095) in position mode, so the inner servo
-// can't follow the column all the way round: near the outer servo's seam a
-// direction may be out of the inner servo's range. The pointer then flips
-// over the top (az + 180, alt 180 - alt), as long as alt_max_deg allows it
-// (set it to 180 if the pointer can swing past the zenith); otherwise the
-// altitude is clamped. Both servos are given speeds in proportion to their
-// moves, so they finish together and the pointer doesn't swing about the
-// altitude axis on the way.
+// Both servos run multi-turn (servos.h), so neither has a seam: the column
+// always takes the short way round, any number of turns, and the inner
+// servo follows it. Positions are only known within one turn after a servo
+// power cycle, which is all the pointer needs with 1:1 gears: the column's
+// angle within a turn is the azimuth, and inner - c*outer within a turn is
+// the altitude. So goals are worked out within a turn and placed in each
+// servo's turn count nearest where it is now.
+//
+// Both servos get speeds in proportion to their moves, so they finish
+// together and the pointer doesn't tilt on the way.
 #pragma once
 #include <Arduino.h>
 
@@ -29,24 +31,26 @@
 
 struct PointCommand {
   float az_deg, alt_deg;          // requested
-  float az_cmd_deg, alt_cmd_deg;  // the direction actually aimed at (trim, limits)
+  float az_cmd_deg, alt_cmd_deg;  // after trim and limits
   bool az_clamped, alt_clamped;
-  bool flipped;                   // over the top: joints at az + 180, 180 - alt
-  int base_goal, alt_goal;        // ticks: outer (azimuth) and inner (altitude) servo
+  int base_goal, alt_goal;        // outer / inner servo goal, in its turn count
+  int base_from, alt_from;        // their previous goals
+  bool from_known;                // both previous goals were read
   bool sent;                      // at least one servo took the command
 };
 
 namespace pointer {
 constexpr float TICKS_PER_DEG = 4096.0f / 360.0f;
 
-// Work out the goal ticks for az/alt (trim, limits, calibration); no I/O.
+// Work out the goal ticks for az/alt (trim, limits, calibration). Reads
+// both servos' previous goals, as the new ones depend on which turn they're on.
 PointCommand plan(float az_deg, float alt_deg);
 // Send a planned command to the servos; sets c.sent.
 void send(PointCommand &c);
 // plan() + send().
 PointCommand point(float az_deg, float alt_deg);
-// The direction the pointer aims at for these servo positions (-1 = unknown:
-// the other axis is taken as at its reference).
+// The direction the pointer aims at for these servo positions (0-4095 or
+// any turn; -1 = unknown: that axis is taken as at its reference).
 void ticksToAzAlt(int outer, int inner, float &az_deg, float &alt_deg);
 int slewSpeedSteps();  // config slew rate in servo steps/s
 }  // namespace pointer

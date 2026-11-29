@@ -283,8 +283,10 @@ void setTorque(bool on) {
   Guard g;
   if (on) {
     for (Axis *a : {&azAxis, &elAxis}) {
-      int pos = a->readPosition();
-      if (pos >= 0) a->moveTo(pos, pointer::slewSpeedSteps());  // a move turns torque on
+      // Hold where it is: its position in its own turn count (a goal of the
+      // 0-4095 reading could be a whole turn away).
+      int pos;
+      if (a->readTurns(pos)) a->moveTo(pos, pointer::slewSpeedSteps());  // a move turns torque on
     }
     goals_sent = false;
   } else {

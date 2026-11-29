@@ -6,9 +6,8 @@
 // "base" is the outer servo (column, azimuth), "alt" the inner one (shaft
 // inside the column, altitude through bevel gears); pointer.h has the model.
 struct ServoConfig {
-  // Reference pose: both encoder readings at a known az/alt. The default
-  // puts the outer servo's seam to the south and the inner servo mid-turn
-  // at the zenith.
+  // Reference pose: both encoder readings at a known az/alt (only their
+  // positions within a turn matter: the servos run multi-turn).
   int base_reference_ticks = 2048;
   int alt_reference_ticks = 2048;
   float base_reference_az_deg = 0;
@@ -24,7 +23,7 @@ struct ServoConfig {
   float az_offset_deg = 0;   // trim added to every command
   float alt_offset_deg = 0;
   float az_min_deg = 0, az_max_deg = 360;
-  float alt_min_deg = -90, alt_max_deg = 90;  // joint altitude: up to 180 lets it flip over the top
+  float alt_min_deg = -90, alt_max_deg = 90;
   float slew_deg_per_s = 20;  // tracking / manual move speed
   bool reference_set = false; // false = still the uncalibrated default
 };

@@ -53,7 +53,7 @@ bool Axis::detect() {
 
 bool Axis::moveTo(int ticks, int speed_steps_s, int acc) {
   if (id < 0) return false;
-  return bus.WritePosEx(id, constrain(ticks, 0, 4095), constrain(speed_steps_s, 1, 3400), acc) != 0;
+  return bus.WritePosEx(id, constrain(ticks, -MAX_GOAL, MAX_GOAL), constrain(speed_steps_s, 1, 3400), acc) != 0;
 }
 
 bool Axis::setTorque(bool on) {
@@ -63,7 +63,30 @@ bool Axis::setTorque(bool on) {
 
 int Axis::readPosition() {
   if (id < 0) return -1;
-  return bus.ReadPos(id);
+  int raw = bus.readWord(id, SMS_STS_PRESENT_POSITION_L);
+  return raw == -1 ? -1 : raw & 0x0FFF;
+}
+
+bool Axis::readGoal(int &ticks) {
+  if (id < 0) return false;
+  int raw = bus.readWord(id, SMS_STS_GOAL_POSITION_L);
+  if (raw == -1) return false;
+  ticks = (raw & 0x8000) ? -(raw & 0x7FFF) : raw;  // sign-magnitude
+  return true;
+}
+
+bool Axis::readTurns(int &ticks) {
+  int goal;
+  if (!readGoal(goal)) return false;
+  int present = bus.readWord(id, SMS_STS_PRESENT_POSITION_L);  // ReadPos() would sign it
+  if (present == -1) return false;
+  present &= 0x0FFF;
+  // The servo is at (or moving towards) its goal: the present reading is
+  // the goal's turn plus or minus less than half a turn.
+  int d = ((present - goal) % 4096 + 4096) % 4096;
+  if (d >= 2048) d -= 4096;
+  ticks = goal + d;
+  return true;
 }
 
 ServoStatus Axis::readStatus() {

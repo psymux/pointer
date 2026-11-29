@@ -12,11 +12,14 @@
 //   info                registers that can block a move (mode, torque, limits)
 //   regs                raw dump of the azimuth servo's registers 0-79
 //   torque 0|1          switch torque off/on (off then on clears an overload alarm)
-//   az P / el P         move a servo to raw position P (0-4095); stops tracking.
+//   az P / el P         move a servo to raw position P (0-4095), the short way
+//                       round from where it is; stops tracking.
 //                       az = outer servo (column), el = inner servo: moving
 //                       the outer one alone tilts the pointer too
-//   reach               which directions the gimbal reaches straight, over
-//                       the top (flipped), or only clamped, for this calibration
+//   stop                stop tracking and horizon mode (servos hold)
+//   rw az|el ADDR       read a servo register word
+//   wb|ww az|el ADDR V  write a servo register byte/word (EEPROM unlocked for ADDR < 40)
+//   goal az|el P        send a signed goal in the servo's turn count (multi-turn)
 //   wifi SSID PASSWORD  save Wi-Fi credentials and join (PASSWORD may be empty)
 //   pos T KIND QUERY    print az/alt of a target at unix time T (or "now"),
 //                       e.g. "pos now solar-system mars", "pos 1764300000 star Sirius"
@@ -122,7 +125,9 @@ static void handleCommand(String cmd) {
     tracker::clearTarget("Raw serial move");
     Axis &a = cmd[0] == 'a' ? azAxis : elAxis;
     tracker::Guard g;
-    int pos = constrain(cmd.substring(3).toInt(), 0, 4095);
+    int pos = constrain(cmd.substring(3).toInt(), 0, 4095), now;
+    // Multi-turn: P within the turn nearest where the servo is.
+    if (a.readTurns(now)) pos = now + ((pos - now) % 4096 + 6144) % 4096 - 2048;
     bool ack = a.moveTo(pos, 1500);
     Serial.printf("%s: move to %d -> %s, error 0x%02X\n", a.name, pos, ack ? "ack" : "NO ACK", a.bus.Error);
   } else if (cmd.startsWith("wifi ")) {
@@ -148,17 +153,32 @@ static void handleCommand(String cmd) {
     datasite::statusJson(doc.to<JsonObject>());
     serializeJson(doc, Serial);
     Serial.println();
-  } else if (cmd == "reach") {
-    // One row per altitude, one column per 10 deg of azimuth from north:
-    // . straight, F flipped over the top, X clamped (not reachable).
-    Serial.println("reach: . straight, F over the top, X clamped; azimuth 0-350 in 10 deg steps");
-    for (int alt = 90; alt >= -10; alt -= 10) {
-      String row;
-      for (int az = 0; az < 360; az += 10) {
-        PointCommand c = pointer::plan(az, alt);
-        row += c.alt_clamped || c.az_clamped ? 'X' : c.flipped ? 'F' : '.';
-      }
-      Serial.printf("alt %3d  %s\n", alt, row.c_str());
+  } else if (cmd == "stop") {
+    // Stop tracking and horizon mode; the servos hold where they are.
+    String err;
+    tracker::setHorizonMode("", err);
+    tracker::clearTarget("Stopped from serial");
+    Serial.println("stopped");
+  } else if (cmd.startsWith("wb ") || cmd.startsWith("ww ") || cmd.startsWith("rw ") || cmd.startsWith("goal ")) {
+    // Register access for servo experiments: wb|ww az|el ADDR VALUE (EEPROM
+    // unlocked around writes below 40), rw az|el ADDR, goal az|el SIGNED_POS.
+    int s1 = cmd.indexOf(' '), s2 = cmd.indexOf(' ', s1 + 1), s3 = cmd.indexOf(' ', s2 + 1);
+    String op = cmd.substring(0, s1);
+    Axis &a = cmd.substring(s1 + 1, s2) == "az" ? azAxis : elAxis;
+    long v1 = cmd.substring(s2 + 1, s3 < 0 ? cmd.length() : s3).toInt();
+    long v2 = s3 < 0 ? 0 : cmd.substring(s3 + 1).toInt();
+    tracker::Guard g;
+    if (op == "rw") {
+      int raw = a.bus.readWord(a.id, v1);
+      Serial.printf("%s: word %ld = %d (0x%04X)\n", a.name, v1, raw, raw & 0xFFFF);
+    } else if (op == "goal") {
+      int r = a.bus.WritePosEx(a.id, (s16)v1, 300, 20);
+      Serial.printf("%s: goal %ld -> %s\n", a.name, v1, r ? "ack" : "NO ACK");
+    } else {
+      if (v1 < 40) a.bus.unLockEprom(a.id);
+      int r = op == "wb" ? a.bus.writeByte(a.id, v1, v2) : a.bus.writeWord(a.id, v1, v2);
+      if (v1 < 40) a.bus.LockEprom(a.id);
+      Serial.printf("%s: %s %ld = %ld -> %s\n", a.name, op.c_str(), v1, v2, r ? "ack" : "NO ACK");
     }
   } else if (cmd == "time") {
     time_t t = time(nullptr);

@@ -42,10 +42,22 @@ struct Axis {
   void begin();
   bool detect();              // scans IDs 0-20
   bool present() const { return id >= 0; }
-  // Move to an absolute position at a speed in steps/s (4096 steps/rev).
+  // Multi-turn position mode: both angle limits 0 (set at detect). The
+  // servo then counts turns: a goal is a signed position in its own turn
+  // count (about +-8 turns), and it moves straight there, across 0/4095.
+  // Present position (readPosition) still reads 0-4095; the goal register
+  // keeps the turn count, so readTurns() recovers the unwrapped position.
+  // Torque off/on doesn't reset the count; a servo power cycle does.
+  static constexpr int MAX_GOAL = 30000;
+  // Move to a position in the servo's turn count at a speed in steps/s
+  // (4096 steps/rev).
   bool moveTo(int ticks, int speed_steps_s, int acc = 50);
   bool setTorque(bool on);
-  int readPosition();         // -1 on failure
+  int readPosition();         // 0-4095, -1 on failure
+  // Unwrapped position: the goal's turn, plus or minus half a turn. Right
+  // when the servo is still (or was moved by hand less than half a turn).
+  bool readTurns(int &ticks);
+  bool readGoal(int &ticks);  // last goal, in the servo's turn count
   ServoStatus readStatus();
   // Debug helpers for the serial console.
   void printInfo();

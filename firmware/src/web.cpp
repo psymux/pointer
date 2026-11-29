@@ -324,7 +324,6 @@ static void commandJson(JsonObject o, const PointCommand &c) {
   o["alt_cmd_deg"] = c.alt_cmd_deg;
   o["az_clamped"] = c.az_clamped;
   o["alt_clamped"] = c.alt_clamped;
-  o["flipped"] = c.flipped;
   o["base_goal"] = c.base_goal;
   o["alt_goal"] = c.alt_goal;
 }

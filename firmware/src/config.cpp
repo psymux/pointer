@@ -26,7 +26,7 @@ bool loadConfig() {
   JsonObject sv = doc["servo"];
   s.reference_set = sv["reference_set"] | s.reference_set;
   // An uncalibrated file holds the old defaults (all 0), which leave the
-  // gimbal almost nothing in reach: keep the current defaults instead.
+  // gimbal a poor starting point: keep the current defaults instead.
   if (s.reference_set) {
     s.base_reference_ticks = sv["base_reference_ticks"] | s.base_reference_ticks;
     s.alt_reference_ticks = sv["alt_reference_ticks"] | s.alt_reference_ticks;
