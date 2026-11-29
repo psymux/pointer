@@ -263,12 +263,7 @@ static void handleHorizonMode() {
 
 // ------------------------------------------------------------------- servo
 
-static void axisJson(JsonObject o, Axis &a, bool is_base) {
-  ServoStatus st;
-  {
-    tracker::Guard g;
-    st = a.readStatus();
-  }
+static void axisJson(JsonObject o, Axis &a, const ServoStatus &st, float deg) {
   o["present"] = st.present;
   o["id"] = a.id;
   o["gpio"] = a.pin;
@@ -282,7 +277,7 @@ static void axisJson(JsonObject o, Axis &a, bool is_base) {
     return;
   }
   o["position_ticks"] = st.position;
-  o["position_deg"] = is_base ? pointer::ticksToAz(st.position) : pointer::ticksToAlt(st.position);
+  o["position_deg"] = deg;
   o["temperature_c"] = st.temperature;
   o["voltage_v"] = st.voltage;
   o["torque_enabled"] = st.torque;
@@ -298,8 +293,17 @@ static void handleServoStatus() {
   doc["available"] = any;
   doc["disabled"] = false;
   if (!any) doc["error"] = "no servo answered on GPIO" + String(azAxis.pin) + " or GPIO" + String(elAxis.pin);
-  axisJson(doc["base"].to<JsonObject>(), azAxis, true);
-  axisJson(doc["alt"].to<JsonObject>(), elAxis, false);
+  ServoStatus outer, inner;
+  {
+    tracker::Guard g;
+    outer = azAxis.readStatus();
+    inner = elAxis.readStatus();
+  }
+  // Coupled axes: the altitude depends on both servos (pointer.h).
+  float az, alt;
+  pointer::ticksToAzAlt(outer.present ? outer.position : -1, inner.present ? inner.position : -1, az, alt);
+  axisJson(doc["base"].to<JsonObject>(), azAxis, outer, az);
+  axisJson(doc["alt"].to<JsonObject>(), elAxis, inner, alt);
   sendJson(200, doc);
 }
 
@@ -320,6 +324,7 @@ static void commandJson(JsonObject o, const PointCommand &c) {
   o["alt_cmd_deg"] = c.alt_cmd_deg;
   o["az_clamped"] = c.az_clamped;
   o["alt_clamped"] = c.alt_clamped;
+  o["flipped"] = c.flipped;
   o["base_goal"] = c.base_goal;
   o["alt_goal"] = c.alt_goal;
 }
@@ -344,6 +349,9 @@ static void calibrationJson(JsonDocument &doc) {
   doc["alt_reference_alt_deg"] = s.alt_reference_alt_deg;
   doc["base_dir"] = s.base_dir;
   doc["alt_dir"] = s.alt_dir;
+  doc["az_gear"] = s.az_gear;
+  doc["alt_gear"] = s.alt_gear;
+  doc["alt_coupling"] = s.alt_coupling;
   doc["az_offset_deg"] = s.az_offset_deg;
   doc["alt_offset_deg"] = s.alt_offset_deg;
   doc["az_min_deg"] = s.az_min_deg;
@@ -394,6 +402,10 @@ static void handleCalibrationDirections() {
   if (!readBody(body)) return;
   config.servo.base_dir = (body["base_dir"] | config.servo.base_dir) < 0 ? -1 : 1;
   config.servo.alt_dir = (body["alt_dir"] | config.servo.alt_dir) < 0 ? -1 : 1;
+  config.servo.alt_coupling = body["alt_coupling"] | config.servo.alt_coupling;
+  float az_gear = body["az_gear"] | config.servo.az_gear, alt_gear = body["alt_gear"] | config.servo.alt_gear;
+  if (az_gear > 0.01f) config.servo.az_gear = az_gear;
+  if (alt_gear > 0.01f) config.servo.alt_gear = alt_gear;
   saveConfig();
   JsonDocument doc;
   calibrationJson(doc);

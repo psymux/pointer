@@ -265,6 +265,12 @@
         <div class="row" style="margin-top: 14px;">
           <button id="cal-base-dir-btn" class="secondary" onclick="toggleDirection('base_dir')">Azimuth: …</button>
           <button id="cal-alt-dir-btn" class="secondary" onclick="toggleDirection('alt_dir')">Altitude: …</button>
+          <button id="cal-coupling-btn" class="secondary" onclick="toggleDirection('alt_coupling')">Inner shaft follows column: …</button>
+        </div>
+        <div class="muted" style="margin-top: 10px;">
+          The altitude shaft runs inside the azimuth column, so turning the column alone tilts the pointer.
+          The inner servo turns with the column to cancel that. If the pointer tilts while only the
+          azimuth changes, flip <em>Inner shaft follows column</em>.
         </div>
         <div class="muted" style="margin-top: 10px;">
           Reversing an axis keeps the reference pose, so the pointer stays correct at that
@@ -1058,6 +1064,8 @@
         btn.textContent = `${label}: ${reversed ? 'reversed' : 'normal'}`;
         btn.className = reversed ? 'danger' : 'secondary';
       }
+      const coupling = document.getElementById('cal-coupling-btn');
+      coupling.textContent = `Inner shaft follows column: ${calibration.alt_coupling > 0 ? 'same way' : calibration.alt_coupling < 0 ? 'opposite way' : 'off'}`;
       for (const [key, id] of [['az_offset_deg', 'cal-az-offset'], ['alt_offset_deg', 'cal-alt-offset']]) {
         const input = document.getElementById(id);
         // Leave a value alone while it is being typed into.
@@ -1118,8 +1126,8 @@
 
     async function toggleDirection(key) {
       if (!calibration) return;
-      const next = { base_dir: calibration.base_dir, alt_dir: calibration.alt_dir };
-      next[key] = next[key] === -1 ? 1 : -1;
+      const next = { base_dir: calibration.base_dir, alt_dir: calibration.alt_dir, alt_coupling: calibration.alt_coupling };
+      next[key] = key === 'alt_coupling' ? -(next[key] || 1) : next[key] === -1 ? 1 : -1;
       try {
         calibration = await request('/api/calibration/directions', {
           method: 'POST',

@@ -12,7 +12,7 @@ Arduino framework, built with PlatformIO. Repo: github.com/psymux/pointer (this 
 - `src/ratelimit.*`: per-host request log and limits, on flash (`/net/hosts.json`, written on every request) so no reboot or crash loop resets them: celestrak.org 12/h and ≥5 s apart, ssd.jpl.nasa.gov 30/h and ≥2 s apart, anything else (the data site) 300/h. `net::withGet` asks it before every request; a refused request returns `net::RATE_LIMITED` without connecting. Serial `hosts` and `/api/settings` → `requests` show the log.
 - `src/tle.*`: TLE cache: RAM (capped at 32) + `/tle/store.bin` (fixed-size records, file kept open, catnr→record index in RAM; old `/tle/<catnr>.txt` files are migrated once). 6 h TTL (or as new as the data site's), stale copy used if a fetch fails. From the site's 100-object files: one fetch refreshes every wanted TLE in the file. An object a fresh site lacks is treated as having no TLE (no Celestrak call). Failed Celestrak lookups are remembered for 24 h in `/tle/failed.txt`, across reboots.
 - `src/tracker.*`: active target, lists (`/lists/<id>.json`; no file = the default list), horizon mode (`/horizon.txt`), resume after reboot (`/active.json`). Tracking task: 4 Hz, sends a move only when a goal tick changes (and every 5 s). Fetch task: data site manifest poll, TLE refresh (one file per 2 s from the site, one TLE per 8 s from Celestrak), spacecraft prefetch for list items, horizon picks, resume.
-- `src/pointer.*`: az/alt ↔ ticks from `config.servo` (same fields as `opi/pointer_config.json`).
+- `src/pointer.*`: az/alt ↔ ticks for the shaft-in-shaft gimbal (model in `pointer.h`): outer servo turns the column (azimuth), inner servo turns a shaft inside it that drives the pointer's axle through bevel gears (altitude). Altitude follows the inner shaft *relative to the column*, so the inner goal includes `alt_coupling` × the outer move (default -1: one 1:1 spur mesh). Also `az_gear`/`alt_gear` (default 1). Both servos get speeds in proportion to their moves so they finish together and the pointer doesn't tilt on the way. Each servo is one turn (0-4095), so near the outer seam some directions are out of the inner servo's range: the pointer then flips over the top (az+180, 180-alt) if `alt_max_deg` allows (set 180 if the pointer can swing past the zenith), else altitude is clamped. Serial `reach` maps what's reachable straight / flipped / clamped for the current calibration; the gap moves with where the inner servo's horn sits on its spline.
 - `src/web.*` + `web/index.html`: the opi page, adapted, and the same JSON API, plus `/api/settings`, `/api/settings/observer`, `/api/calibration/limits`, `/api/wifi`, `/api/wifi/scan`. `tools/embed_web.py` gzips the page into `src/web_index.h` at build time (generated: don't edit).
 - `src/display.*`: status screen behind a `Display` interface (Adafruit_GFX, so GxEPD2 e-ink can replace the ST7789 later). T-Display-S3's parallel LCD isn't driven yet.
 - `src/net.*`: Wi-Fi (credentials in `/config.json`; none or failing → open setup AP `Pointer-XXXX` with captive portal), NTP, mDNS `pointer.local`, HTTPS (`getLines`/`getText`/`getJson`; certificate checked when given a root CA, else `setInsecure` for Celestrak/Horizons).
@@ -40,8 +40,10 @@ Arduino framework, built with PlatformIO. Repo: github.com/psymux/pointer (this 
 
 | Axis | T-Display | T-Display-S3 | UART |
 |---|---|---|---|
-| Azimuth | GPIO25 | GPIO10 | Serial1 |
-| Elevation | GPIO26 | GPIO11 | Serial2 |
+| Outer servo (column, azimuth; `AZ`) | GPIO13 | GPIO10 | Serial1 |
+| Inner servo (inner shaft, altitude; `EL`) | GPIO15 | GPIO11 | Serial2 |
+
+- 29 Nov 2026: moved from GPIO25/26 to 13/12 for the two-servo gimbal; GPIO12 boot-looped the board ("invalid header: 0xffffffff", its pull-up selects 1.8 V flash), so the inner servo went to GPIO15 (strapping too, but high is its default).
 
 - RX and TX on the same GPIO: Arduino-ESP32 3.3.11+ switches it to open-drain one-wire mode automatically.
 - Each data line has a 1-2.2 kΩ pull-up to 3V3 (required in one-wire mode). The servo's data line idles at ~3.0 V on its own.
@@ -53,7 +55,7 @@ Arduino framework, built with PlatformIO. Repo: github.com/psymux/pointer (this 
 - Working on hardware (28 Nov 2026): Wi-Fi + setup AP, NTP, web UI/API, search of every kind, tracking (Vega, Voyager 1, ISS), presets, Electron list, horizon mode, resume after reboot. ~144 KB heap free while tracking, low-water ~90 KB.
 - Data site (28 Nov 2026), on hardware: manifest, search of every kind with launch dates, tracking LRO / Voyager 1 / Europa Clipper from the site (≤0.9′ from Horizons topocentric live), Electron list (120/128 positioned; the 8 others are classified USA payloads and CAPSTONE), list status 1.8 s. No Celestrak or Horizons calls while the site is fresh. ~140 KB heap free after boot, low-water ~47 KB.
 - **Celestrak blocked this network (28 Nov 2026)**: connections time out, from the board and the PC (same public IP), after a few reboots' worth of repeated lookups for classified objects. The data site is unaffected (GitHub fetches it). Don't add code that asks Celestrak for the same object repeatedly.
-- Not yet done: calibration on a real mounted pointer, the second (elevation) servo, buttons, Space-Track fallback, the T-Display-S3 LCD, e-ink.
+- Not yet done: calibration of the two-servo gimbal (first built 29 Nov 2026; check `alt_coupling`'s sign and the gear ratios on it), buttons, Space-Track fallback, the T-Display-S3 LCD, e-ink.
 - Known: azimuth is one turn (0-4095) in STS position mode, unlike opi's multi-turn Dynamixel base, so a move across the encoder seam goes the long way round. At 9 V the servo stops 3-5 counts short of a goal.
 - First run on hardware (28 Nov 2026, tdisplay): boots and prints `AZ: servo ID 1 on GPIO25`, `EL: no servo found on GPIO26`.
 - **The 12 V STS3215 does not move at 5 V.** At 4.8 V it answers on the bus and accepts moves, but the motor stage never switches on: load reads -100% with 0 mA, position doesn't change, and after 2 s it trips the overload alarm (status 0x20, red LED flashing, torque cut to 20%). Same servo on 12 V moves fine: 3603→2049 in ~1.5 s, ≤78 mA unloaded, ±1 count. So the "5 V from USB" decision below is wrong for this variant. Not yet decided between:
@@ -81,7 +83,7 @@ Arduino framework, built with PlatformIO. Repo: github.com/psymux/pointer (this 
 
 - Never call `pinMode()` on a servo pin: it detaches the UART.
 - The UART hears its own transmissions on a one-wire bus. `EchoSTS` discards that echo before each read. Don't use `EchoSTS` with an adapter board that has no echo: it would swallow the real reply.
-- Classic ESP32: don't use strapping pins 2, 12, 15 for servos (the bus idles high and GPIO12 high at boot breaks booting). GPIO34-39 are input-only.
+- Classic ESP32: don't use strapping pins 2 or 12 for servos (the bus idles high and has a pull-up; GPIO12 high at reset selects 1.8 V flash and the board boot-loops). GPIO15 is OK (high is its default). GPIO34-39 are input-only.
 - T-Display-S3: GPIO15 must be driven HIGH to power the LCD.
 - STS3215 low-voltage cut-out defaults to 4.0 V; watch `ReadVoltage()` under load when running from 5 V.
 - Servo library: SCServo (github.com/workloads/scservo), class `SMS_STS`.

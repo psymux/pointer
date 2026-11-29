@@ -12,7 +12,11 @@
 //   info                registers that can block a move (mode, torque, limits)
 //   regs                raw dump of the azimuth servo's registers 0-79
 //   torque 0|1          switch torque off/on (off then on clears an overload alarm)
-//   az P / el P         move a servo to raw position P (0-4095); stops tracking
+//   az P / el P         move a servo to raw position P (0-4095); stops tracking.
+//                       az = outer servo (column), el = inner servo: moving
+//                       the outer one alone tilts the pointer too
+//   reach               which directions the gimbal reaches straight, over
+//                       the top (flipped), or only clamped, for this calibration
 //   wifi SSID PASSWORD  save Wi-Fi credentials and join (PASSWORD may be empty)
 //   pos T KIND QUERY    print az/alt of a target at unix time T (or "now"),
 //                       e.g. "pos now solar-system mars", "pos 1764300000 star Sirius"
@@ -32,6 +36,7 @@
 #include "datasite.h"
 #include "display.h"
 #include "net.h"
+#include "pointer.h"
 #include "ratelimit.h"
 #include "servos.h"
 #include "targets.h"
@@ -143,6 +148,18 @@ static void handleCommand(String cmd) {
     datasite::statusJson(doc.to<JsonObject>());
     serializeJson(doc, Serial);
     Serial.println();
+  } else if (cmd == "reach") {
+    // One row per altitude, one column per 10 deg of azimuth from north:
+    // . straight, F flipped over the top, X clamped (not reachable).
+    Serial.println("reach: . straight, F over the top, X clamped; azimuth 0-350 in 10 deg steps");
+    for (int alt = 90; alt >= -10; alt -= 10) {
+      String row;
+      for (int az = 0; az < 360; az += 10) {
+        PointCommand c = pointer::plan(az, alt);
+        row += c.alt_clamped || c.az_clamped ? 'X' : c.flipped ? 'F' : '.';
+      }
+      Serial.printf("alt %3d  %s\n", alt, row.c_str());
+    }
   } else if (cmd == "time") {
     time_t t = time(nullptr);
     Serial.printf("time: %s (%s)\n", net::timeValid() ? "set" : "NOT set", ctime(&t));

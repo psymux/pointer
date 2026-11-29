@@ -1,11 +1,15 @@
-// Per-board pins. Classic ESP32: don't use strapping pins 2, 12, 15 for
-// servos; GPIO34-39 are input-only.
+// Per-board pins. Classic ESP32 strapping pins: a servo line idles high (and
+// has a pull-up), so GPIO12 is out (high at reset selects 1.8 V flash and the
+// board boot-loops with "invalid header") and so is GPIO2 (must be low or
+// floating for download mode). GPIO15 is fine: high is its default, and it
+// only decides whether the ROM prints its boot messages. GPIO34-39 are input-only.
+// AZ = outer servo (column), EL = inner servo (shaft inside the column).
 #pragma once
 
 namespace board {
 #if defined(BOARD_TDISPLAY_ORIGINAL)
-constexpr int AZ_PIN = 25;
-constexpr int EL_PIN = 26;
+constexpr int AZ_PIN = 13;
+constexpr int EL_PIN = 15;
 constexpr int LCD_POWER = -1;  // not needed on this board
 // 1.14" ST7789, 135x240, on SPI.
 constexpr bool HAS_TFT = true;
