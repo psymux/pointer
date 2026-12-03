@@ -15,7 +15,7 @@ namespace {
 
 constexpr uint32_t POLL_MS = 3600 * 1000;
 constexpr uint32_t RETRY_MS = 300 * 1000;
-constexpr uint32_t STALE_S = 24 * 3600;
+constexpr uint32_t STALE_S = 48 * 3600;  // TLEs 1-2 days old still aim well; GitHub runs the site's build about daily
 
 std::mutex mu;  // everything below: the fetch task writes, web handlers read
 using Lock = std::lock_guard<std::mutex>;

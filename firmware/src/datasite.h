@@ -4,7 +4,7 @@
 //
 // The pointer reads this one host, with its certificate checked, instead of
 // querying Celestrak and Horizons. Callers fall back to those directly when
-// the site is unreachable, more than a day old, or turned off (empty URL).
+// the site is unreachable, more than two days old, or turned off (empty URL).
 #pragma once
 #include <Arduino.h>
 #include <ArduinoJson.h>
@@ -22,13 +22,13 @@ bool enabled();  // a URL is configured
 // limit, a missing file) isn't the site being down, and asking the original
 // sources instead is the traffic the site exists to avoid (Celestrak blocked
 // this network on 28 Nov 2026). The pointer goes to them only once the site
-// itself is stale (fresh() false: no manifest under a day old). The one
+// itself is stale (fresh() false: no TLEs under two days old). The one
 // place this policy is decided; every fallback point asks it.
 inline bool shouldFallBack(const String &) { return false; }
 // Fetch the manifest when it's due: hourly, every 5 minutes after a failure.
 // Call from the background fetch task. Returns true if it fetched.
 bool poll();
-// The manifest has been read and its TLEs are less than a day old.
+// The manifest has been read and its TLEs are less than two days old.
 bool fresh();
 uint32_t tleUpdated();  // when the site's TLEs came from Celestrak (unix), 0 if unknown
 void statusJson(JsonObject o);
